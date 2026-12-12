@@ -16,7 +16,7 @@ uv run --extra vad rtpbench analyze pub/barge-s*-{clean,lte,lte-bad}-pcm{u,a}/*-
 ```
 
 Conditions of the calls: as the baseline's, image `rtpbench:965085c223d2`, 16 CPUs, 0 clock
-steps. The analysis is the code of the commit that added this folder; it reads only the
+steps. The analysis is the code of the commit that last changed this folder; it reads only the
 archived captures and the caller's and agent's logs, so its numbers do not depend on the host.
 The full outputs are [methods](methods/summary.md) and [barge-in](barge-in/summary.md).
 
@@ -47,16 +47,17 @@ documentation, so none is named here.
   p95**, on every profile and codec. Coval's onset rule (RMS above 0.01 of full scale) finds the
   agent's onset only 6-13 ms late, but ends the caller's turn 65 ms early, and 240 ms early at
   p5: the soft tail of a sentence is under −40 dBFS.
-- **webrtcvad and Silero at 16 kHz on a recording read turns short, and spread over 190-310
-  ms.** They end the caller's turn late (webrtcvad +24 ms on PCMU, +42 on PCMA; Silero about
-  +50) and find the agent less late, so at p50 webrtcvad reads −9 ms on PCMU and −53 on PCMA,
-  Silero at 16 kHz about −20. Per turn (p5 to p95), webrtcvad runs from −80 to +158 ms on PCMU
-  and −191 to +117 on PCMA; Silero at 16 kHz, the tightest, from −68 to +135 on clean and −94
-  to +170 on lte-bad. Silero at 8 kHz reads long instead, up to 311 ms, and misses 8 of 215
-  replies (9 on lte-bad PCMA).
+- **webrtcvad and Silero on a recording read turns short, and spread over 130-310 ms.** They
+  end the caller's turn late (webrtcvad +24 ms on PCMU, +42 on PCMA; Silero +31 to +48) and find
+  the agent less late, so at p50 webrtcvad reads −9 ms on PCMU and −53 on PCMA, Silero −32 to −3
+  at 8 kHz and −19 to +8 at 16 kHz. Per turn (p5 to p95), webrtcvad runs from −80 to +158 ms on
+  PCMU and −191 to +117 on PCMA; Silero at 8 kHz, the tightest, from −72 to +75 on clean and −96
+  to +110 on lte-bad, and misses one reply in 1290; upsampled to 16 kHz, from −66 to +143 on
+  clean and −96 to +160 on lte-bad.
 - **A mean per call hides the spread, and still moves with outliers.** With webrtcvad on PCMU, on clean
   and lte, every call's mean of gaps is within 9 ms of its true mean while its turns are off by
-  −64 to +158 ms. With Silero at 8 kHz a few late detections move a call's mean by up to 321 ms.
+  −64 to +158 ms. On lte-bad the means scatter from call to call: −93 to −18 ms with webrtcvad
+  on PCMA, −59 to +31 with Silero at 8 kHz.
   The 0.5 s floor dropped no turn here, where the agent never answered in under 1.5 s; it drops
   every turn a faster agent answers in under 0.5 s, so for such an agent the mean reads high.
 - **A recorder that appends payloads as they arrive is seconds off after a few lost packets**,
@@ -81,8 +82,8 @@ from (the caller's end against the agent's onset) is in [methods](methods/summar
 | the agent's capture, labelled: an agent-side log | -0 [-0, -0] | -0 [-0, -0] | -80 [-87, -75] | -80 [-88, -73] | -88 [-156, -29] | -92 [-157, -40] |
 | recording, rms at both edges | +88 [+34, +256] | +88 [+34, +257] | +87 [+33, +258] | +89 [+35, +261] | +110 [+24, +274] | +103 [+11, +267] |
 | recording, webrtcvad at both edges | -9 [-63, +158] | -53 [-191, +117] | -11 [-64, +154] | -51 [-188, +113] | +6 [-80, +158] | -36 [-182, +104] |
-| recording, silero at both edges | +20 [-65, +225] (207/215) | +30 [-54, +265] (207/215) | +19 [-64, +243] (207/215) | +37 [-53, +266] (207/215) | +34 [-58, +232] (207/215) | +37 [-92, +311] (206/215) |
-| recording, silero16 at both edges | -20 [-66, +119] | -17 [-68, +135] | -19 [-70, +119] | -20 [-72, +142] | +2 [-79, +153] | -1 [-94, +170] |
+| recording, silero at both edges | -27 [-72, +75] | -32 [-70, +74] | -25 [-78, +69] | -32 [-70, +64] | -3 [-84, +102] (214/215) | -11 [-96, +110] |
+| recording, silero16 at both edges | -19 [-66, +131] | -18 [-64, +143] | -19 [-66, +143] | -17 [-63, +138] | +8 [-86, +160] | +1 [-96, +157] |
 | recording appending payloads as they arrive, webrtcvad | -9 [-63, +158] | -53 [-191, +117] | -991 [-2067, +7007] (176/215) | -968 [-2121, +6461] (165/215) | +1265 [-1805, +7018] (181/215) | +1350 [-1513, +6944] (181/215) |
 
 The mean of gaps per call, Coval's Latency, against the mean of the call's true latencies, ms:
@@ -92,8 +93,8 @@ median [min, max] over the 5 calls; gaps counted / turns.
 | --- | --- | --- | --- | --- | --- | --- |
 | rms | +107 [+107, +107] (215/215) | +107 [+107, +108] (215/215) | +107 [+103, +110] (215/215) | +108 [+106, +109] (215/215) | +132 [+80, +146] (215/215) | +120 [+67, +143] (215/215) |
 | webrtcvad | +5 [+0, +9] (215/215) | -53 [-55, -49] (215/215) | +7 [-3, +7] (215/215) | -52 [-56, -50] (215/215) | +29 [-28, +41] (215/215) | -40 [-93, -18] (215/215) |
-| silero | +66 [+31, +274] (207/215) | +68 [+45, +290] (207/215) | +56 [+40, +280] (207/215) | +75 [+59, +293] (207/215) | +80 [+22, +306] (207/215) | +85 [+34, +321] (206/215) |
-| silero16 | -3 [-7, +1] (215/215) | +2 [-4, +9] (215/215) | -4 [-11, +2] (215/215) | +1 [-2, +7] (215/215) | +31 [-24, +40] (215/215) | +27 [-36, +41] (215/215) |
+| silero | -15 [-16, -11] (215/215) | -26 [-27, -25] (215/215) | -13 [-16, -10] (215/215) | -24 [-26, -22] (215/215) | +14 [-43, +31] (214/215) | +8 [-59, +26] (215/215) |
+| silero16 | -2 [-5, +5] (215/215) | -0 [-5, +8] (215/215) | +2 [-2, +5] (215/215) | +0 [-10, +6] (215/215) | +27 [-30, +45] (215/215) | +27 [-38, +44] (215/215) |
 
 ## Barge-in
 
@@ -110,15 +111,15 @@ Measured − truth, ms: p50 [p5, p95] over the 230 stops of each profile and cod
 | rtpbench: wire, gate | -4 [-86, +0] | -3 [-86, +0] | -2 [-104, +0] | -2 [-110, +0] | -2 [-104, +0] | -1 [-112, +0] |
 | wire, rms | +1 [-79, +6] | +2 [-83, +6] | +2 [-92, +6] | +2 [-110, +6] | +0 [-94, +6] | +0 [-105, +6] |
 | recording, webrtcvad | +71 [-21, +102] | +84 [-2, +102] | +82 [-18, +105] | +89 [-8, +104] | +63 [-28, +138] | +63 [-32, +130] |
-| wire, silero16 | +32 [-3, +112] | +53 [-3, +118] | +28 [-2, +115] | +52 [-3, +118] | +29 [-7, +138] | +63 [-5, +142] |
+| wire, silero16 | +14 [-2, +57] | +16 [-3, +64] | +15 [-3, +52] | +15 [-3, +63] | +10 [-38, +78] | +8 [-16, +82] |
 | recording appending payloads as they arrive, webrtcvad | +71 [-21, +102] | +84 [-2, +102] | -879 [-1688, +103] (50/230) | -850 [-1611, +56] (51/230) | -290 [-1467, +1308] (49/230) | -533 [-1779, +1198] (47/230) |
 
 - **Energy rules time a stop to the ms at the median and read early in the tail**: the gate and
   Coval's RMS rule −4 to +2 ms at p50, 79-112 ms early at p5, where the speech before the cut
   had already gone soft.
 - **A VAD reads every stop long by its hangover**: webrtcvad on a recording +63 to +89 ms at
-  p50 and up to +138; Silero at 16 kHz, on the wire, +28 to +63. A stop webrtcvad reads as 500 ms took about
-  420.
+  p50 and up to +138; Silero at 16 kHz, on the wire, +8 to +16 and up to +82. A stop webrtcvad
+  reads as 500 ms took about 420.
 - Appending payloads finds a fifth of the stops on lte and lte-bad, and those seconds off.
 - Here the interjection's onset is the caller's own label; a recording detects it too, which
   adds the onset error of its detector.

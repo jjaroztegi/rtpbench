@@ -5,10 +5,8 @@
              the onset rule of Coval's TTS time-to-first-audio benchmark (coval-ai/benchmarks,
              runner/src/coval_bench/metrics/ttfa.py), applied to both edges of every span
   webrtcvad  WebRTC VAD, aggressiveness 3, 10 ms frames
-  silero     Silero VAD 6.2.3 (ONNX) at 8 kHz, 32 ms windows; speech from p >= 0.5 until p < 0.35
-  silero16   the same on the audio upsampled to 16 kHz. Fed a whole call, the 8 kHz mode answers
-             speech that follows earlier speech and a long silence tens of ms late, sometimes not
-             at all; the 16 kHz mode on the same audio does not.
+  silero     Silero VAD 6.3 (ONNX) at 8 kHz, 32 ms windows; speech from p >= 0.5 until p < 0.35
+  silero16   the same on the audio upsampled to 16 kHz
 
 All but gate run raw: no minimum durations and no padding, so their bias shows. They need the
 `vad` extra (webrtcvad-wheels, onnxruntime, numpy); the Silero model is fetched once from
@@ -35,10 +33,10 @@ WEBRTC_FRAME = 80
 SILERO_WINDOW = 256
 SILERO_ON, SILERO_OFF = 0.5, 0.35
 SILERO_WHEEL = (
-    "https://files.pythonhosted.org/packages/84/ef/"
-    "9099037ed6f180ea33220178df4107112c0ce2bf5fb4d6f6ab19db2844ed/"
-    "silero_vad-6.2.3-py3-none-any.whl",
-    "7b7f5436cfcb02fae583a05b512ea96467fd449fe54cb49a5e4f06c51a1e43b8",
+    "https://files.pythonhosted.org/packages/45/e4/"
+    "5b8e7edbd7dd64c56a5f2b6794cef3479a9cf6953cd369386a94e5a45f21/"
+    "silero_vad-6.3-py3-none-any.whl",
+    "4ac390372ab796e13051684f3f61bb87e2ee49ed947626285f4d55a19e6a3b90",
 )
 
 
