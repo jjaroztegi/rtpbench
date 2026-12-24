@@ -47,6 +47,7 @@ class Sent:
     ssrc: int
     suite: str = S
     late_ms: int = 0
+    ts: int | None = None  # else its tick's
     pad: int = 0
     corrupt: bool = False
     rtcp: bool = False
@@ -57,7 +58,8 @@ class Sent:
         at = self.n - start
         said = SPEECH[at * 160 : (at + 1) * 160] if 0 <= at < words else b""
         payload = said or bytes([g711.SILENCE[pt]]) * 160
-        packet = rtp.pack(pt, self.index & 0xFFFF, self.n * 160, self.ssrc, payload)
+        ts = self.n * 160 if self.ts is None else self.ts
+        packet = rtp.pack(pt, self.index & 0xFFFF, ts, self.ssrc, payload)
         if self.pad:
             packet = bytes([packet[0] | 0x20]) + packet[1:] + bytes(self.pad - 1)
             packet += bytes([self.pad])
@@ -199,6 +201,27 @@ def test_a_late_packet_from_before_the_change_is_not_judged(ssrc: int) -> None:
     assert call.judged(stale).verdict == "fail"
 
 
+def test_an_agent_switches_keys_once_and_soon() -> None:
+    """Its first packets after the answer may still be under the old key, none after one under
+    the new; and a clock that stood still in a silence does not make the next ones old."""
+    call = Call()
+
+    def old(first: int, last: int, stopped: int = 0) -> str:
+        def edit(s: Sent) -> Sent | None:
+            if s.up or s.n < CHANGE:
+                return s
+            if s.n < CHANGE + stopped:
+                return None
+            s = replace(s, index=s.index - stopped, ts=(s.n - stopped) * 160)
+            return replace(s, key=call.c) if first <= s.n <= last else s
+
+        return call.judged(edit).verdict
+
+    assert old(50, 53) == "pass"
+    assert old(52, 54) == "fail"
+    assert old(90, 90, stopped=40) == "fail"
+
+
 @pytest.mark.parametrize(("moved", "verdict"), [(True, "pass"), (False, "fail")])
 def test_a_new_key_at_a_new_address_starts_a_new_rollover_counter(
     moved: bool, verdict: str
@@ -237,6 +260,15 @@ def test_a_wrap_is_a_high_seq_then_a_low_one_of_one_source() -> None:
         return replace(s, ssrc=1 if s.n >= 25 else 9, index=s.index & 0xFFFF) if s.up else s
 
     assert wrap_verdicts(wrapping().wire(another)) == ("inconclusive", "inconclusive")
+
+    def wrapped(s: Sent) -> Sent:  # and here only the first did
+        if not s.up:
+            return s
+        return replace(s, ssrc=9) if s.n < 45 else replace(s, index=100 + s.n)
+
+    w = wrapping(up0=65536 - 25).wire(wrapped)
+    w.log["seq0"] = 100
+    assert wrap_verdicts(w) == ("inconclusive", "inconclusive")
 
     plain = wrapping().wire(another)
     del plain.log["srtp"]
