@@ -802,15 +802,16 @@ def check_cancel(w: Wire) -> Result:
         return r
     t = cancel[0]
     ok = w.find(_final("CANCEL"), sent=False)
-    r.checks.append(
-        Check(
-            "CANCEL answered 2xx", ok is not None and ok[1].status < 300, ok[1].first if ok else ""
-        )
-    )
     final = w.find(_final("INVITE"), sent=False)
+    # the call was answered while the CANCEL was on its way
+    crossed = bool(final and ok and final[1].status < 300 and final[0] < ok[0])
+    status = ok[1].status if ok else 0
+    # the 2xx to the INVITE ended the transaction to cancel: 481 is a right answer
+    good = None if crossed and status == 481 else 200 <= status < 300
+    r.checks.append(Check("CANCEL answered 2xx", good, ok[1].first if ok else ""))
     if final is None:
         r.checks.append(Check("INVITE ended 487", False, "no final response"))
-    elif final[1].status < 300 and ok is not None and final[0] < ok[0]:
+    elif crossed:
         r.checks.append(Check("INVITE ended 487", None, "answered before the CANCEL arrived"))
     else:
         r.checks.append(Check("INVITE ended 487", final[1].status == 487, final[1].first))
@@ -1224,7 +1225,7 @@ def check_timer(w: Wire) -> Result:
     if not ok or not expires:
         return r
     interval = int(expires.split(";")[0])
-    kept = sip.param(expires, "refresher") == "uac" and "timer" in ok[1].get("require")
+    kept = sip.param(expires, "refresher").lower() == "uac" and "timer" in tags
     r.checks.append(Check("refresher=uac kept, Require: timer", kept, expires))
     invites: dict[str, tuple[int, sip.Message]] = {}
     for t, out, m in w.msgs:

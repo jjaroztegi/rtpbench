@@ -26,6 +26,9 @@ _COMPACT = {
     "m": "contact",
     "l": "content-length",
     "c": "content-type",
+    "b": "referred-by",  # RFC 3892
+    "r": "refer-to",  # RFC 3515
+    "x": "session-expires",  # RFC 4028
 }
 
 

@@ -124,14 +124,22 @@ def msg(first: str, cseq: str) -> sip.Message:
 
 
 @pytest.mark.parametrize(
-    ("answered_at", "verdict"), [(5, "inconclusive"), (3000, "fail"), (None, "pass")]
+    ("answered_at", "cancel", "verdict"),
+    [
+        (5, "200 OK", "inconclusive"),
+        (5, "481 X", "inconclusive"),  # the 2xx had ended the INVITE's transaction
+        (5, "500 X", "fail"),
+        (3000, "200 OK", "fail"),
+        (None, "200 OK", "pass"),
+        (None, "481 X", "fail"),
+    ],
 )
-def test_cancel_race_is_not_a_failure(answered_at: int | None, verdict: str) -> None:
+def test_cancel_race_is_not_a_failure(answered_at: int | None, cancel: str, verdict: str) -> None:
     final = msg("SIP/2.0 200 OK", "1 INVITE") if answered_at else msg("SIP/2.0 487 X", "1 INVITE")
     msgs = [
         (0, True, msg("CANCEL sip:a SIP/2.0", "1 CANCEL")),
         (answered_at or 2, False, final),
-        (10, False, msg("SIP/2.0 200 OK", "1 CANCEL")),
+        (10, False, msg(f"SIP/2.0 {cancel}", "1 CANCEL")),
     ]
     w = Wire({}, None, sorted(msgs, key=lambda m: m[0]), [], [])
     assert check_cancel(w).verdict == verdict
@@ -490,6 +498,12 @@ def test_invite_copy(answers: list[tuple[int, str, str]], verdict: str) -> None:
     assert cases.check_invite_retransmit(w).verdict == verdict
 
 
+def test_refer_to_in_its_compact_form() -> None:
+    refer = sip.Message("REFER sip:caller@x SIP/2.0", [("r", "<sip:operator@y>")])
+    r = cases.check_refer(Wire({"pt": 0, "ssrc": 0}, None, [(1, False, refer)], [], []))
+    assert next(c for c in r.checks if c.name.startswith("Refer-To")).ok
+
+
 @pytest.mark.parametrize(
     ("frag", "verdict"),
     [("200 OK", "pass"), ("408 Request Timeout", "inconclusive"), ("", "pass")],
@@ -533,6 +547,22 @@ def test_timer_without_the_extension_is_unsupported() -> None:
     broken = cases.check_timer(Wire({"pt": 0}, None, [(1, True, invite), (2, False, ok)], [], []))
     assert broken.verdict == "fail"
     assert cases.expected("unsupported") == "unsupported"
+
+
+@pytest.mark.parametrize(
+    ("name", "refresher", "option"),
+    [
+        ("Session-Expires", "uac", "timer"),
+        ("x", "uac", "timer"),
+        ("Session-Expires", "UAC", "100rel, Timer"),
+    ],
+)
+def test_a_timer_taken_in_any_spelling(name: str, refresher: str, option: str) -> None:
+    invite = sip.Message("INVITE sip:agent@x SIP/2.0", [("CSeq", "1 INVITE"), *cases.TIMER])
+    took = [(name, f"90;refresher={refresher}"), ("Require", option)]
+    ok = sip.Message("SIP/2.0 200 OK", [("CSeq", "1 INVITE"), *took])
+    r = cases.check_timer(Wire({"pt": 0}, None, [(1, True, invite), (2, False, ok)], [], []))
+    assert [c.ok for c in r.checks[:2]] == [True, True]
 
 
 def _info_call(status: str | None) -> Wire:
