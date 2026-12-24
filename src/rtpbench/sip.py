@@ -527,6 +527,7 @@ class Dialog:
         invite: Message,
         local_ip: str,
         to_tag: str,
+        user: str = "agent",
     ) -> Dialog:
         d = cls(
             sock,
@@ -536,7 +537,7 @@ class Dialog:
             invite.get("from"),
             invite.get("call-id"),
             uri_of(invite.get("contact")),
-            "agent",
+            user,
         )
         d.routes = invite.all("record-route")
         return d

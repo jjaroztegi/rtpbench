@@ -393,3 +393,26 @@ def test_agent_side_split_takes_a_capture_cut_to_the_headers(tmp_path: Path) -> 
     assert cases._split(down, side, False) is not None
     other = [(t, rtp.Packet(p.pt, p.seq, p.ts, p.ssrc, False, b"x" * 160)) for t, p in down]
     assert cases._split(other, side, False) is None
+
+
+@pytest.mark.parametrize("outbound", [False, True])
+def test_the_caller_is_found_whoever_placed_the_call(outbound: bool, tmp_path: Path) -> None:
+    """Both ends use one RTP port; a call the agent placed is logged as `outbound`."""
+    us, them = ("10.0.0.1", 5060), ("10.0.0.2", 5060)
+    far, near = (us, them) if not outbound else (them, us)
+    invite = sip.Message("INVITE sip:x SIP/2.0", [("Call-ID", "c"), ("CSeq", "1 INVITE")])
+    ok = sip.response(invite, 200, "OK", "t")
+    _raw_pcap(
+        tmp_path / "caller.pcap",
+        [
+            (0, *far, *near, invite.render()),
+            (1, *near, *far, ok.render()),
+            (2, us[0], 4000, them[0], 4000, rtp.pack(0, 1, 160, 7, b"u" * 160)),
+            (3, them[0], 4000, us[0], 4000, rtp.pack(0, 9, 320, 8, b"d" * 160)),
+        ],
+    )
+    log = {"rtp_port": 4000, "call_id": "c"} | ({"outbound": True} if outbound else {})
+    (tmp_path / "caller.json").write_text(json.dumps(log))
+    w = cases.load(tmp_path)
+    assert [sent for _, sent, _ in w.msgs] == [not outbound, outbound]
+    assert ([p.ssrc for _, p in w.up], [p.ssrc for _, p in w.down]) == ([7], [8])

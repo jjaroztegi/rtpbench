@@ -3,17 +3,19 @@ counter each side used, and what a packet that proves nothing does to the verdic
 
 import array
 import socket
+import threading
 import wave
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from itertools import product
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 from unittest import mock
 
 import pytest
 
-from rtpbench import ROOT, analyze, cases, g711, pcap, rtp, sip, srtp
+from rtpbench import ROOT, analyze, caller, cases, g711, pcap, rtp, sip, srtp
+from rtpbench.agent import serve
 from rtpbench.caller import Session
 from rtpbench.cases import Result, Wire
 
@@ -85,19 +87,27 @@ class Call:
     down0: int = 100
     answer: dict[str, Any] = field(default_factory=dict)  # `body` of the answer to the re-INVITE
     offer: dict[str, Any] = field(default_factory=dict)  # and of the re-INVITE
+    outbound: ClassVar[bool] = False  # the agent placed it; each side counts its own CSeq from 1
 
     def messages(self) -> list[tuple[int, bool, sip.Message]]:
+        offer, answer = body(0, self.a), body(0, self.c)
+        if self.outbound:
+            offer, answer = answer, offer
         first, change = (
             sip.Message(
                 "INVITE sip:agent@x SIP/2.0",
-                [("Via", f"SIP/2.0/UDP x;branch=z9hG4bK{n}"), ("CSeq", f"{n} INVITE")],
+                [("Via", f"SIP/2.0/UDP x;branch=z9hG4bK{n}"), ("CSeq", f"{cseq} INVITE")],
                 sdp,
             )
-            for n, sdp in ((1, body(0, self.a)), (2, body(8, self.b, **self.offer)))
+            for n, cseq, sdp in (
+                (1, 1, offer),
+                (2, 1 if self.outbound else 2, body(8, self.b, **self.offer)),
+            )
         )
-        ok = sip.response(first, 200, "OK", "t", body(0, self.c))
+        ok = sip.response(first, 200, "OK", "t", answer)
         taken = sip.response(change, 200, "OK", "t", body(8, self.d, **self.answer))
-        msgs = [(0, True, first), (1, False, ok), (999 * MS, True, change)]
+        ours = not self.outbound
+        msgs = [(0, ours, first), (1, not ours, ok), (999 * MS, True, change)]
         return [*msgs, (1000 * MS - 1, False, taken)]
 
     def wire(
@@ -116,10 +126,17 @@ class Call:
         cap = analyze.split(grams, ("a", 4000), srtp.Negotiation([m[1:] for m in msgs]))
         said = [{"speech": [(100 * 160, 110 * 160)]}]
         log = {"pt": 8, "ssrc": 1, "srtp": S, "seq0": self.up0 & 0xFFFF, "said": said}
+        log["outbound"] = self.outbound
         return Wire(log, None, msgs, cap.up, cap.down, up_auth=cap.up_auth, down_auth=cap.down_auth)
 
     def judged(self, edit: Callable[[Sent], Sent | None] = lambda s: s) -> Result:
         return judge(self.wire(edit))
+
+
+@pytest.fixture(params=[False, True], ids=["inbound", "outbound"])
+def either_way(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every `Call`, placed by the caller and by the agent."""
+    monkeypatch.setattr(Call, "outbound", request.param)
 
 
 def judge(w: Wire, case: str = "codec-change-key") -> Result:
@@ -132,11 +149,13 @@ def notes(r: Result) -> list[str]:
     return [c.name for c in r.checks if not c.ok]
 
 
+@pytest.mark.usefixtures("either_way")
 def test_both_sides_on_their_new_keys_pass() -> None:
     r = Call().judged()
     assert (r.verdict, notes(r)) == ("pass", [])
 
 
+@pytest.mark.usefixtures("either_way")
 def test_a_caller_still_on_its_old_key_proves_nothing() -> None:
     """The agent may have heard the question because the key never changed."""
     call = Call()
@@ -152,6 +171,7 @@ def test_a_caller_packet_that_does_not_authenticate_proves_nothing() -> None:
     assert Call().judged(lambda s: replace(s, corrupt=s.up and s.n == 95)).verdict == "inconclusive"
 
 
+@pytest.mark.usefixtures("either_way")
 def test_a_new_salt_is_no_new_master_key() -> None:
     call = Call()
     call.b = call.a[: srtp.KEY] + call.b[srtp.KEY :]
@@ -159,6 +179,7 @@ def test_a_new_salt_is_no_new_master_key() -> None:
     assert (r.verdict, notes(r)) == ("inconclusive", ["re-INVITE offers a new master key"])
 
 
+@pytest.mark.usefixtures("either_way")
 def test_a_key_used_before_it_was_offered_fails() -> None:
     call = Call()
     r = call.judged(lambda s: replace(s, key=call.d) if not s.up and s.n == 10 else s)
@@ -166,6 +187,7 @@ def test_a_key_used_before_it_was_offered_fails() -> None:
     assert r.checks[0].detail.startswith("1 of 200 ")  # and it is no switch to that key
 
 
+@pytest.mark.usefixtures("either_way")
 def test_an_agent_on_its_old_key_fails_even_once_and_padded() -> None:
     """Padding is read after decrypting: before, its length byte is ciphertext, and a packet
     whose byte happened to be too large was in no count at all."""
@@ -274,6 +296,7 @@ def wrapping(**options: Any) -> Call:
     return Call(a=key, b=key, **options)
 
 
+@pytest.mark.usefixtures("either_way")
 def test_a_wrap_is_a_high_seq_then_a_low_one_of_one_source() -> None:
     assert wrap_verdicts(wrapping(up0=100).wire()) == ("inconclusive", "inconclusive")
     assert wrap_verdicts(wrapping().wire()) == ("pass", "pass")
@@ -319,6 +342,7 @@ def test_a_wrap_not_sent_at_rollover_counter_1_is_not_one() -> None:
 WRAPS = {"before": 65536 - 25, "after": 65536 - 75, "none": 100}  # the seq a side starts at
 
 
+@pytest.mark.usefixtures("either_way")
 @pytest.mark.parametrize(
     ("key", "moved", "lines", "wrap", "late", "missing"),
     list(
@@ -387,6 +411,7 @@ def test_every_answer_by_what_was_really_sent(
     assert r.verdict == expected, notes(r)
 
 
+@pytest.mark.usefixtures("either_way")
 @pytest.mark.parametrize(
     ("key", "ssrc", "wrap", "reordered", "missing"),
     list(
@@ -448,6 +473,7 @@ def exchange(
     return tuple(msgs)
 
 
+@pytest.mark.usefixtures("either_way")
 @pytest.mark.parametrize(
     ("second", "key", "uses", "copy", "early"),
     list(
@@ -484,8 +510,8 @@ def test_every_second_negotiation_by_the_key_in_force(
         status, final = (491, b"") if second == "refused" else (200, theirs)
         more = exchange(3, 2400, True, ours, status, final, theirs if early else b"")
     if copy:
-        first, taken = call.messages()[1][2], call.messages()[3][2]
-        more += ((2500 * MS, False, first), (2510 * MS, False, taken))
+        first, taken = call.messages()[1][1:], call.messages()[3][1:]
+        more += ((2500 * MS, *first), (2510 * MS, *taken))
     agreed = call.d if second == "refused" else e[key]
     used = {"agreed": agreed, "superseded": call.d, "proposed": e[key]}[uses]
 
@@ -850,3 +876,128 @@ def test_no_key_in_the_error_for_a_line_that_cannot_be_used() -> None:
         with pytest.raises(ValueError, match="a=crypto") as e:
             srtp.parse(value)
         assert value.split("inline:")[1].split("|")[0] not in str(e.value)
+
+
+@pytest.fixture
+def near(monkeypatch: pytest.MonkeyPatch) -> tuple[str, int]:
+    """Where the next incoming session listens, already bound."""
+    sock = caller._udp(0)
+    monkeypatch.setattr(caller, "_udp", lambda port: sock if port == 5060 else caller_udp(port))
+    monkeypatch.setattr(sip, "T1", 0.05)
+    return "127.0.0.1", sock.getsockname()[1]
+
+
+caller_udp = caller._udp
+
+
+def placed(near: tuple[str, int], offer: bytes, ack: bool) -> tuple[Session, socket.socket]:
+    """A session that took a call from an agent (a socket, its SIP and its media in one), which
+    has sent its ACK already."""
+    far = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    far.bind(("127.0.0.1", 0))
+    far.settimeout(2)
+    dialog = sip.Dialog.uac(far, near, f"sip:rtpbench@127.0.0.1:{near[1]}", "127.0.0.1")
+    invite = dialog.request("INVITE", offer)
+    far.sendto(b"OPTIONS sip:rtpbench@127.0.0.1 SIP/2.0\r\nCSeq: 1 OPTIONS\r\n\r\n", near)
+    for _ in range(2):  # and a copy of the INVITE
+        far.sendto(invite.render(), near)
+    if ack:
+        dialog.ack(sip.response(invite, 200, "OK", "t"))
+    return Session("sip:agent@127.0.0.1", (g711.PCMU, g711.PCMA), incoming=True), far
+
+
+def test_an_agents_call_is_answered_in_its_format_and_suite(
+    near: tuple[str, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In its first G.711 law, on its first line of a suite we take, under a key of our own; a
+    copy of its INVITE gets the same, and a re-INVITE of ours goes to its Contact."""
+    monkeypatch.setenv("RTPBENCH_SRTP", T)
+    key = srtp.master()[T]
+    lines = [srtp.line(1, S, srtp.master()[S]), srtp.line(7, T, key)]
+    s, far = placed(near, sip.sdp("127.0.0.1", 4000, [8, 0], crypto=lines), ack=True)
+    s.answer()
+    s.wait(lambda: False, 0.05)
+    first, copy = far.recv(65535), far.recv(65535)
+    assert first == copy
+    ok = sip.parse(first)
+    answer = sip.parse_sdp(ok.body)
+    assert s.tx is not None
+    assert s.rx is not None
+    assert (ok.status, answer.pts, srtp.usable(answer)) == (200, [8], [(7, T, s.tx.master)])
+    assert (s.pt, s.addr, s.rx.master) == (8, ("127.0.0.1", 4000), key)
+    assert s.reinvite(pt=g711.PCMU) is None  # never answered
+    change = sip.parse(far.recv(65535))
+    assert change.first == f"INVITE sip:rtpbench@127.0.0.1:{far.getsockname()[1]} SIP/2.0"
+    assert (sip.tag(change.get("from")), change.get("to")) == (
+        sip.tag(ok.get("to")),
+        ok.get("from"),
+    )
+    assert s.origin[1] == 1
+
+
+def test_the_200_to_an_agents_call_is_resent_until_its_ack(near: tuple[str, int]) -> None:
+    s, far = placed(near, sip.sdp("127.0.0.1", 4000, [0]), ack=False)
+    with pytest.raises(sip.SipError, match="no ACK"):
+        s.answer()
+    far.settimeout(0)
+    got = [sip.parse(far.recv(65535)) for _ in range(6)]
+    assert [m.status for m in got] == [200] * 6
+    assert len({m.render() for m in got}) == 1
+
+
+@pytest.mark.parametrize(
+    ("pts", "suite", "says"),
+    [([9], S, "no G.711 format .payload types 9"), ([0], T, "no SRTP suite")],
+)
+def test_an_agents_offer_without_our_format_or_suite_is_refused(
+    pts: list[int], suite: str, says: str, near: tuple[str, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("RTPBENCH_SRTP", S)
+    line = srtp.line(1, suite, srtp.master()[suite])
+    offer = sip.sdp("127.0.0.1", 4000, [0], crypto=[line]).replace(
+        b"SAVP 0", f"SAVP {pts[0]}".encode()
+    )
+    s, far = placed(near, offer, ack=True)
+    with pytest.raises(sip.SipError, match=says):
+        s.answer()
+    assert sip.parse(far.recv(65535)).status == 488
+
+
+def test_no_call_from_the_agent_is_an_error(
+    near: tuple[str, int], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(caller, "INCOMING_S", 0.05)
+    log = cases.run("codec-change", "sip:agent@127.0.0.1", 1, outbound=True)
+    assert log == {
+        "case": "codec-change",
+        "outbound": True,
+        "error": "no INVITE from the agent in 0 s",
+        "seed": 1,
+    }
+    assert capsys.readouterr().out == "listening on sip:rtpbench@127.0.0.1\n"
+
+
+@pytest.mark.parametrize("suites", [None, [S]])
+def test_the_reference_agent_places_a_call(
+    suites: list[str] | None, near: tuple[str, int], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if suites:
+        monkeypatch.setenv("RTPBENCH_SRTP", S)
+    logs: list[dict[str, Any]] = []
+    uri = f"sip:rtpbench@{near[0]}:{near[1]}"
+
+    def agent() -> None:
+        logs.append(serve(tmp_path / "ready", 0, 0, call_uri=uri, suites=suites))
+
+    thread = threading.Thread(target=agent, daemon=True)
+    thread.start()
+    s = Session("sip:agent@127.0.0.1", (g711.PCMU,), incoming=True)
+    s.answer()
+    heard: list[rtp.Packet] = []
+    s.start(lambda n, t: bytes(160), lambda t, p: heard.append(p))
+    assert s.wait(lambda: len(heard) > 3, 5)
+    s.hangup()
+    thread.join(5)
+    assert not thread.is_alive()
+    assert {p.ssrc for p in heard} == {logs[0]["ssrc"]}
+    assert logs[0]["srtp"] == s.suite == (suites and S)

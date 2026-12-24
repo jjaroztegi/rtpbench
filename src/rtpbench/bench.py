@@ -403,6 +403,17 @@ class Stack:
         cmd = ["exec", "-T", *env, "caller", "python", "-m", "rtpbench", *args]
         return self.compose(*cmd, lines=lines)
 
+    def listening(self, *place: str) -> Callable[[str], None]:
+        """For `caller`'s `lines`: when the caller listens, have the agent call it with the
+        compose command `place`, the caller's URI added."""
+        from rtpbench.caller import LISTENING
+
+        def read(line: str) -> None:
+            if line.startswith(LISTENING):
+                self.compose(*place, line.removeprefix(LISTENING).strip())
+
+        return read
+
     def builds(self) -> dict[str, str]:
         """Each image the stack builds, by service, as it pulls or builds them: rtpbench's own
         (RTPBENCH_IMAGE), and the rest with their pinned tag followed by `-` and their
@@ -682,13 +693,14 @@ def cases(
     carrier: bool = False,
     tls: bool = False,
     srtp: list[str] | None = None,
+    outbound: bool = False,
     *,
     progress: Progress,
 ) -> tuple[str, bool]:
     """Conformance cases against the reference agent: each behaviour of each case, in Docker
     behind the netem router and, with `carrier`, the carrier, `runs` times per profile, with
-    `tls` over TLS, with `srtp` SRTP. Repeat k uses seed + k - 1. Returns the summary and
-    whether every case was proven in every repeat."""
+    `tls` over TLS, with `srtp` SRTP, with `outbound` the agent placing the calls. Repeat k uses
+    seed + k - 1. Returns the summary and whether every case was proven in every repeat."""
     from rtpbench import cases as cs
 
     out.mkdir(parents=True, exist_ok=True)
@@ -706,6 +718,7 @@ def cases(
                 partial(stack.sh, "router"), seed, out / "tls" if tls else None, srtp
             )
             conds |= {"profiles": profiles, "runs": runs, "carrier": carrier}
+            conds["outbound"] = outbound
             conds["builds"] = stack.built
             if carrier:
                 conds["images"] = stack.compose("images")
@@ -718,13 +731,19 @@ def cases(
                             (out / rel).mkdir(parents=True, exist_ok=True)
                             progress.unit(f"{profile} {name}/{behaviour}{_repeat(k, runs)}")
                             args = ["--out", f"/out/{rel}", "--seed", str(seed + k - 1)]
-                            agent = ["agent", *args, "--case", name, "--behaviour", behaviour]
-                            agent += agent_args
-                            stack.compose("exec", "-d", "agent", "python", "-m", "rtpbench", *agent)
-                            _wait_for(out / rel / "ready", 120)
-                            call = ["case", name, uri, "--proxy", proxy]
+                            agent = ["exec", "-d", "agent", "python", "-m", "rtpbench", "agent"]
+                            agent += [*args, "--case", name, "--behaviour", behaviour, *agent_args]
+                            call = ["case", name, uri, "--proxy", proxy, *args]
+                            place = None
+                            if outbound:
+                                call.append("--outbound")
+                                agent += ["--srtp", ",".join(srtp)] if srtp else []
+                                place = stack.listening(*agent, "--call")
+                            else:
+                                stack.compose(*agent)
+                                _wait_for(out / rel / "ready", 120)
                             with stack.tap(rel):
-                                stack.caller(*call, *args)
+                                stack.caller(*call, lines=place)
                                 _wait_for(out / rel / "agent.json", 30)
                             done.append(cs.Run(profile, k, name, behaviour, rel))
                             _verdict(progress, out / rel, profile, behaviour)

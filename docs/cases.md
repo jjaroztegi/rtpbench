@@ -105,6 +105,20 @@ outside a hold: how many per call, and whether the RTP clock kept time across it
 and marked the restart. Speech is detected with every pause heard as silence: joined by sequence
 number alone, a reply would run on from the speech before the pause, and its onset go unheard.
 
+## When the agent places the call
+
+```sh
+uv run --extra vad rtpbench cases --outbound --srtp
+```
+
+With `--outbound` the agent sends the INVITE, over UDP, and rtpbench answers it: in the agent's
+first G.711 law and, with `--srtp`, on its first line with a suite rtpbench takes, under a key of
+rtpbench's own. From there the case runs as above: checks and reports still call rtpbench's side
+the caller, and it sends the re-INVITE. Agents often handle one in a call they placed with other
+code than in a call they answered. The codec-change cases and `seq-wrap` run this way, without the
+carrier. An agent that offers no G.711, or no SRTP with `--srtp`, is answered 488 and fails, as does
+one that does not call within 60 s.
+
 ## Through the carrier
 
 With `--carrier`, four more cases are what real trunks send; the carrier rewrites the call and
