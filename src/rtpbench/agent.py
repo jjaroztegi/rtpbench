@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from rtpbench import bargein, g711, sip, speech, srtp
+from rtpbench.caller import parse_uri
 from rtpbench.clock import CLOCK
 from rtpbench.rtp import FRAME, PTIME_NS, SAMPLE_NS, Frame, Packet, Receiver, Sender, first_seq
 from rtpbench.voice import GATE, voice
@@ -306,7 +307,8 @@ def _local_ip(peer: tuple[str, int]) -> str:
 class Uas:
     """The reference agent's SIP side of one call: answers (after ringing, if the case says so),
     resends its final response to the INVITE until ACKed, and takes CANCEL and BYE as the case
-    says. `sock`: the transport the INVITE came on (a UDP socket or `sip.Tcp`)."""
+    says; or places the call (`call`), and then takes the same requests. `sock`: the transport
+    the INVITE came on (a UDP socket or `sip.Tcp`)."""
 
     def __init__(
         self,
@@ -387,11 +389,7 @@ class Uas:
         elif msg.method == "ACK":
             self.unacked = b""
             if self.late and self.sender is None and self.dialog and msg.body:
-                answer = sip.parse_sdp(msg.body)
-                if (pt := next((p for p in answer.pts if p in g711.NAMES), self.pt)) != self.pt:
-                    self.pt = pt
-                    self._prepare(answer)
-                self._media(answer)
+                self._answered(sip.parse_sdp(msg.body))
             elif msg.body and self.suite:  # the answer to our offer in a 2xx: the caller's key
                 self._crypto(sip.parse_sdp(msg.body))
             # ACK for a 487: the call never was (one for a 503 to a copy, while ringing, is not)
@@ -436,6 +434,15 @@ class Uas:
         if self.dialog is None:
             return
         self.dialog.answered(msg)
+        if self.invite and msg.branch == self.invite.branch and msg.status >= 200:
+            if msg.status >= 300:
+                self.dialog.ack_failure(self.invite, msg)
+                self.done = True
+                return
+            self.dialog.confirm(msg)
+            if self.sender is None:
+                self.end_at = None
+                self._answered(sip.parse_sdp(msg.body))
         taken = self.refer is not None and msg.branch == self.refer.branch and msg.status == 202
         if self.bye and msg.branch == self.bye.branch and msg.status >= 200:
             self.end_at = time.monotonic() + (5.0 if self.case.transfer == "early" else 0.0)
@@ -447,6 +454,34 @@ class Uas:
         if self.bye is None:
             self.bye = self.dialog.request("BYE")
             self.dialog.send(self.bye)
+
+    def call(self, uri: str, suites: list[str]) -> None:
+        """Place the call: an INVITE to `uri` offering both laws (or the case's only one), over
+        SRTP if there are `suites`, in that order."""
+        host, port = parse_uri(uri)
+        self.addr = (socket.gethostbyname(host), port)
+        local = _local_ip(self.addr)
+        self.dialog = sip.Dialog.uac(self.sock, self.addr, uri, local)
+        self.to_tag = sip.tag(self.dialog.local)
+        pts = list(g711.NAMES) if self.case.only is None else [self.case.only]
+        crypto = [srtp.line(n, s, self.keys[s]) for n, s in enumerate(suites, 1)]
+        origin = (self.origin[0], self.origin[1])
+        offer = sip.sdp(local, self.rtp.getsockname()[1], pts, origin=origin, crypto=crypto)
+        self.origin[1] += 1
+        self.pt = pts[0]
+        self._prepare(sip.parse_sdp(offer))  # before the INVITE: it takes a while
+        self.invite = self.dialog.request("INVITE", offer)
+        self.dialog.send(self.invite)
+        self.end_at = time.monotonic() + 64 * sip.T1  # unless answered
+
+    def _answered(self, answer: sip.Sdp) -> None:
+        """Our offer was answered (in the 2xx to our INVITE, or in the ACK of our 2xx to one
+        without SDP): the media starts."""
+        if (pt := next((p for p in answer.pts if p in g711.NAMES), self.pt)) != self.pt:
+            self.pt = pt
+            self._prepare(answer)
+        self._crypto(answer)
+        self._media(answer)
 
     def _invite(self, msg: sip.Message) -> None:
         self.invite = msg
@@ -671,8 +706,11 @@ def serve(
     barge: bool = False,
     case: Behaviour | None = None,
     tls: Path | None = None,
+    call_uri: str | None = None,
+    suites: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Answer one call; return its per-turn ground truth. Touches `ready` once listening.
+    """Answer one call, or place it to `call_uri`, offering SRTP with `suites` if given; return
+    its per-turn ground truth. Touches `ready` once listening.
 
     `real`: reply with speech (corpus clips, or the WAVs in `replies`), not the synthetic voice.
     `barge`: reply with the long corpus clips and follow the barge-in plan.
@@ -708,6 +746,8 @@ def serve(
         return Responder(pt, seq0, delays, clips, hangover, plan)
 
     call = Uas(sock, rtp, case or Behaviour(), responder, greeting)
+    if call_uri:
+        call.call(call_uri, suites or [])
     sock.settimeout(0)
     for t in streams:
         t.settimeout(0)

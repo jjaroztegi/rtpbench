@@ -2,6 +2,7 @@
 barge-in, reacts to the agent: prompt, wait for the reply, cut in, wait for quiet."""
 
 import bisect
+import contextlib
 import os
 import random
 import secrets
@@ -28,8 +29,10 @@ TURN_TIMEOUT_NS = 60_000_000_000
 # HOST:PORT), so the router can forward them: a transfer's two calls take four. ADVERTISE_PORT is
 # the first when the router's own address on the agent's network is advertised.
 ADVERTISE_PORT, ADVERTISE_PORTS = 40000, 8
+LISTENING = "listening on "  # what an `incoming` session prints before its URI, for the agent
+INCOMING_S = 60.0  # and how long it waits for the agent's INVITE
 NO_MEDIA = (
-    "an agent that sends its audio to the address in our offer, not back to where ours comes "
+    "an agent that sends its audio to the address in our SDP, not back to where ours comes "
     "from, needs that address reachable: see rtpbench target --network and --advertise"
 )
 
@@ -108,6 +111,22 @@ def parse_uri(uri: str) -> tuple[str, int]:
     return host, int(port or (sip.TLS_PORT if sip.secure(uri) else 5060))
 
 
+def _listen(sock: socket.socket | sip.Tcp, uri: str) -> tuple[sip.Message, tuple[str, int]]:
+    """Say that we listen at `uri`; the first INVITE that then comes, and where from."""
+    print(LISTENING + uri, flush=True)
+    deadline = time.monotonic() + INCOMING_S
+    while (left := deadline - time.monotonic()) > 0:
+        sock.settimeout(left)
+        try:
+            data, peer = sock.recvfrom(65535)
+        except TimeoutError:
+            break
+        msg = sip.parse(data)
+        if msg.method == "INVITE" and not sip.tag(msg.get("to")):
+            return msg, peer
+    raise sip.SipError(f"no INVITE from the agent in {INCOMING_S:.0f} s")
+
+
 def _tls(port: int, hostname: str) -> sip.Tls:
     """SIP over TLS from `port`, checking `hostname`'s certificate against the system's trusted
     certificates, or against RTPBENCH_TLS/ca.pem if there is one; with RTPBENCH_TLS/server.crt
@@ -131,6 +150,9 @@ class Session:
 
     The INVITE goes out at once; `wait` pumps SIP (retransmissions, answers to what the far end
     sends) until a condition holds, so a script can act between messages while media flows.
+
+    With `incoming` the agent places the call, over UDP: the session takes its INVITE, `answer`
+    answers it, and the rest is as in a call of ours.
     """
 
     def __init__(
@@ -142,6 +164,7 @@ class Session:
         proxy: str | None = None,
         tcp: bool = False,
         seq0: int | None = None,
+        incoming: bool = False,
     ) -> None:
         host, port = parse_uri(proxy or uri)  # an outbound proxy takes it whatever its URI
         # hosts as the router resolved them (RTPBENCH_RESOLVE, HOST=IP,...): a name on the
@@ -159,15 +182,23 @@ class Session:
         sock: socket.socket | sip.Tcp
         hop = sip.transport(proxy or uri)  # the next hop's
         tcp = tcp or hop == "TCP"
-        if hop == "TLS":
+        self.incoming = incoming
+        if incoming:
+            sock = _udp(5060)
+        elif hop == "TLS":
             sock = _bind(lambda p: _tls(p, host), ports)
         else:
             sock = _bind(sip.Tcp, ports) if tcp else _bind(_udp, ports)
         self.rtp = _bind(_udp, ports)
-        self.dialog = sip.Dialog.uac(sock, peer, uri, local_ip)
+        if incoming:
+            invite, peer = _listen(sock, f"sip:rtpbench@{local_ip}")
+            to_tag = secrets.token_hex(4)
+            self.dialog = sip.Dialog.uas(sock, peer, invite, local_ip, to_tag, "rtpbench")
+        else:
+            self.dialog = sip.Dialog.uac(sock, peer, uri, local_ip)
         self.origin = (secrets.randbelow(1 << 31), 0)  # SDP session id, version
-        # SRTP (RTPBENCH_SRTP: the suites to offer, in order): our master key per suite, and
-        # once answered, the suite and the contexts we send and hear with
+        # SRTP (RTPBENCH_SRTP: the suites to offer, in order, or to take): our master key per
+        # suite, and once answered, the suite and the contexts we send and hear with
         self.offered = [s for s in os.environ.get("RTPBENCH_SRTP", "").split(",") if s]
         self.keys = srtp.master() if self.offered else {}
         self.suite: str | None = None
@@ -176,15 +207,10 @@ class Session:
         self.srtp_error = ""
         self.held = False
         self.dtmf: int | None = None  # telephone-event payload type, if the answer has it
-        port = self.rtp.getsockname()[1]
-        offer = sip.sdp(
-            local_ip, port, list(codecs), origin=self.origin, dtmf=dtmf, crypto=self._crypto()
-        )
         self.headers = headers
         user, password = (os.environ.get(f"RTPBENCH_SIP_{k}") for k in ("USER", "PASSWORD"))
         self.credentials = (user, password) if user and password else None
-        self.invite = self.dialog.request("INVITE", offer, headers)
-        self.invites = {self.invite.branch: self.invite}
+        self.invites: dict[str, sip.Message] = {}  # ours, by branch
         self.final: sip.Message | None = None  # final response to the INVITE
         self.responses: list[sip.Message] = []
         self.requests: list[sip.Message] = []  # from the far end
@@ -197,6 +223,15 @@ class Session:
         self.seq0 = first_seq(bool(self.offered)) if seq0 is None else seq0
         self.ssrc = secrets.randbelow(1 << 32)
         self.media: tuple[Sender, Receiver] | None = None
+        if incoming:
+            self.invite = invite
+            return
+        port = self.rtp.getsockname()[1]
+        offer = sip.sdp(
+            local_ip, port, list(codecs), origin=self.origin, dtmf=dtmf, crypto=self._crypto()
+        )
+        self.invite = self.dialog.request("INVITE", offer, headers)
+        self.invites[self.invite.branch] = self.invite
         try:
             self.dialog.send(self.invite)
         except OSError as e:  # over TCP the caller may retry over UDP; over TLS it cannot
@@ -256,14 +291,18 @@ class Session:
         if self.final is None:
             self.final = msg
             answer = sip.parse_sdp(msg.body)
-            self.addr = (answer.ip, answer.port)
-            self.pt = next((p for p in answer.pts if p in g711.NAMES), -1)  # -1: answer() ends it
-            self.dtmf = answer.dtmf
+            self._open(answer)
             if self.offered:
                 try:
                     self._srtp(answer, answer=True)
                 except sip.SipError as e:  # answer() ends it
                     self.srtp_error = str(e)
+
+    def _open(self, sdp: sip.Sdp) -> None:
+        """Take the address and the formats of the agent's first SDP."""
+        self.addr = (sdp.ip, sdp.port)
+        self.pt = next((p for p in sdp.pts if p in g711.NAMES), -1)  # -1: answer() ends it
+        self.dtmf = sdp.dtmf
 
     def _crypto(self, offer: sip.Sdp | None = None) -> list[str] | None:
         """a=crypto values for our next SDP, if we use SRTP: as an offer, every suite we offer
@@ -390,22 +429,45 @@ class Session:
                 self._follow(answer)
             return
         if req.method == "INVITE":  # a refresh, or a change we take as it comes
-            if req.branch in self.answered:  # a copy
-                self.dialog.reply(req, 200, "OK", self.answered[req.branch])
-                return
-            port = self.rtp.getsockname()[1]
-            try:
-                crypto = self._crypto(sip.parse_sdp(req.body) if req.body else None)
-            except sip.SipError:  # SRTP without the suite in use: the session stays as it is
-                self.dialog.reply(req, 488, "Not Acceptable Here")
-                return
-            self._follow(sip.parse_sdp(req.body))
-            sdp = sip.sdp(self.dialog.local_ip, port, [self.pt], origin=self.origin, crypto=crypto)
-            self.answered[req.branch] = sdp
-            self.dialog.reply(req, 200, "OK", sdp)
+            with contextlib.suppress(sip.SipError):  # refused: the session stays as it is
+                self._take(req)
             return
         self.dialog.reply(req, *((202, "Accepted") if req.method == "REFER" else ()))
         self.remote_bye |= req.method == "BYE"
+
+    def _take(self, req: sip.Message) -> None:
+        """Answer the agent's INVITE 200 (a copy, as before), or 488 and raise SipError if it
+        offers SRTP without the suite in use, or without any of ours."""
+        if req.branch not in self.answered:
+            port = self.rtp.getsockname()[1]
+            try:
+                crypto = self._crypto(sip.parse_sdp(req.body) if req.body else None)
+            except sip.SipError:
+                self.dialog.reply(req, 488, "Not Acceptable Here")
+                raise
+            self._follow(sip.parse_sdp(req.body))
+            sdp = sip.sdp(self.dialog.local_ip, port, [self.pt], origin=self.origin, crypto=crypto)
+            self.answered[req.branch] = sdp
+        self.dialog.reply(req, 200, "OK", self.answered[req.branch])
+
+    def _accept(self) -> sip.Message:
+        """Answer the INVITE that the agent placed the call with, and resend the 200 until its ACK
+        comes (RFC 3261 13.3.1.4); the INVITE. Raises if it offers no G.711 or no SRTP that we
+        take, or the ACK never comes."""
+        offer = sip.parse_sdp(self.invite.body)
+        self._open(offer)
+        if self.pt < 0:
+            self.dialog.reply(self.invite, 488, "Not Acceptable Here")
+            pts = " ".join(map(str, offer.pts))
+            raise sip.SipError(f"the agent offers no G.711 format (payload types {pts or 'none'})")
+        interval, until = sip.T1, time.monotonic() + 64 * sip.T1
+        while time.monotonic() < until:
+            self._take(self.invite)
+            if self.wait(lambda: any(r.method == "ACK" for r in self.requests), interval):
+                return self.invite
+            interval = min(2 * interval, sip.T2)
+        self.request("BYE")
+        raise sip.SipError("the agent sent no ACK for our 200")
 
     def wait(self, cond: Callable[[], bool], timeout: float) -> bool:
         """Pump SIP until `cond()` or `timeout` seconds; whether `cond()` held."""
@@ -426,7 +488,9 @@ class Session:
 
     def answer(self, timeout: float = 32.0) -> sip.Message:
         """The 2xx to the INVITE (ACKed); raises on a failure, no answer, or an answer without
-        G.711 (after hanging up)."""
+        G.711 (after hanging up). When `incoming`, we answer the agent's INVITE: `_accept`."""
+        if self.incoming:
+            return self._accept()
         self.wait(lambda: self.final is not None, timeout)
         if self.final is None:
             raise sip.SipError("INVITE timed out")

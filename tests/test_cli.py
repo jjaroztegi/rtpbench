@@ -185,6 +185,8 @@ def test_report_refuses_an_agent_pcap_it_cannot_read(
         ("target livekit --tls", "--tls: with a URI"),
         ("cases --only codec-change-wrap", "only with --srtp"),
         ("target livekit --carrier --srtp --only codec-change-key", "not with --carrier"),
+        ("cases --outbound --only greeting", "greeting: not with --outbound"),
+        ("cases --outbound --carrier", "--outbound: not with --carrier"),
     ],
 )
 def test_srtp_where_it_cannot_be_tested_is_refused(
@@ -195,3 +197,4 @@ def test_srtp_where_it_cannot_be_tested_is_refused(
     assert says in " ".join(capsys.readouterr().err.split())
     assert "codec-change-wrap" not in cases.names(carrier=False)
     assert "codec-change-wrap" in cases.names(carrier=False, srtp=True)
+    assert cases.names(carrier=False, outbound=True) == ["codec-change", "seq-wrap"]

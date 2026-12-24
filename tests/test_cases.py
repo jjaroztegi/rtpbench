@@ -429,6 +429,10 @@ def test_no_media_names_the_offered_address() -> None:
     silent = cases.no_media(Wire({"pt": 0}, None, msgs, [(3, pkt)], []))
     assert silent is not None
     assert "c=IN IP4 172.20.0.3" in silent.detail
+    called = [(1, False, invite), (2, True, sip.Message(ok.first, ok.headers, invite.body))]
+    silent = cases.no_media(Wire({"pt": 0, "outbound": True}, None, called, [(3, pkt)], []))
+    assert silent is not None
+    assert "our answer gave c=IN IP4 172.20.0.3" in silent.detail
     assert cases.no_media(Wire({"pt": 0}, None, msgs, [(3, pkt)], [(4, pkt)])) is None
     assert cases.no_media(Wire({"pt": 0}, None, msgs[:1], [(3, pkt)], [])) is None  # unanswered
     assert cases.no_media(Wire({"pt": 0}, {}, msgs, [(3, pkt)], [])) is None  # reference agent

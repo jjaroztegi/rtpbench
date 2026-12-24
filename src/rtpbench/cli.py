@@ -30,6 +30,7 @@ SRTP_HELP = (
     + ", ".join(SUITES)
     + ")"
 )
+OUTBOUND_HELP = "the agent places the calls (cases that change a call in progress only)"
 QUICK_START = """\
 quick start, from a clone (Linux, Docker 28 or later, uv):
   uv run rtpbench calibrate --profiles clean --turns 5   # how exactly this host times the wire
@@ -111,7 +112,12 @@ def _target_args(args: argparse.Namespace) -> str | None:
 
 
 def _only(
-    only: str, carrier: bool, stream: bool, srtp: bool, calls: tuple[str, ...] = ()
+    only: str,
+    carrier: bool,
+    stream: bool,
+    srtp: bool,
+    calls: tuple[str, ...] = (),
+    outbound: bool = False,
 ) -> str | None:
     """What is wrong with `--only`, if anything: a name that is neither a case nor in `calls`,
     or a case that cannot run this way, which would otherwise pass without testing anything."""
@@ -130,6 +136,8 @@ def _only(
             return f"{n}: not over TCP or TLS"
         if n in cases.CASES and cases.CASES[n].srtp and not srtp:
             return f"{n}: only with --srtp, whose keys and counters it tests"
+        if outbound and n in cases.CASES and not cases.CASES[n].outbound:
+            return f"{n}: not with --outbound"
     return None
 
 
@@ -198,6 +206,7 @@ judge an agent, use `rtpbench target`.""",
 examples:
   uv run --extra vad rtpbench cases                      # every case: about 17 minutes
   uv run --extra vad rtpbench cases --only hold,refer --profiles clean,lte --runs 3
+  uv run --extra vad rtpbench cases --outbound --srtp    # the agent places the calls
 """,
         formatter_class=Help,
     )
@@ -219,6 +228,7 @@ examples:
     p.add_argument("--carrier", action="store_true", help="call through the carrier (Docker)")
     p.add_argument("--tls", action="store_true", help=TLS_HELP)
     p.add_argument("--srtp", nargs="?", const=",".join(SUITES), metavar="SUITE,...", help=SRTP_HELP)
+    p.add_argument("--outbound", action="store_true", help=OUTBOUND_HELP)
 
     p = sub.add_parser(
         "target",
@@ -311,6 +321,7 @@ examples:
     p.add_argument("--iface", default="eth0")
     p.add_argument("--lines", type=Path, help="prompt.wav, transfer.wav to say")
     p.add_argument("--proxy", help="send a transfer's INVITE here (default: the Refer-To host)")
+    p.add_argument("--outbound", action="store_true", help="listen: the agent at URI calls")
 
     p = sub.add_parser("operator", description="run the transfer target (inside a container)")
     p.add_argument("--ready", type=Path, default=Path("/tmp/ready"))
@@ -419,6 +430,8 @@ example:
             p.add_argument("--case", help="behave as this conformance case needs")
             p.add_argument("--behaviour", default="good", help="with --case: which behaviour")
             p.add_argument("--tls", type=Path, help="SIP over TLS too, with server.crt here")
+            p.add_argument("--call", metavar="URI", help="place the call, to URI")
+            p.add_argument("--srtp", metavar="SUITE,...", help="with --call: offer SRTP")
         else:
             p.add_argument("uri")
             p.add_argument("--turns", type=int, default=20)
@@ -481,13 +494,15 @@ example:
         from rtpbench.bench import cases as run_cases
 
         out = args.out or Path("results") / datetime.now().strftime("%Y%m%d-%H%M%S")
-        if args.only and (problem := _only(args.only, args.carrier, args.tls, bool(args.srtp))):
+        srtp, outbound = bool(args.srtp), args.outbound
+        if outbound and (args.carrier or args.tls):
+            parser.error("--outbound: not with --carrier or --tls")
+        if args.only and (
+            problem := _only(args.only, args.carrier, args.tls, srtp, outbound=outbound)
+        ):
             parser.error(problem)
-        names = (
-            args.only.split(",")
-            if args.only
-            else cases.names(args.carrier, args.tls, bool(args.srtp))
-        )
+        default = cases.names(args.carrier, args.tls, srtp, outbound)
+        names = args.only.split(",") if args.only else default
         docker()
         with progress:
             summary, proven = run_cases(
@@ -499,6 +514,7 @@ example:
                 args.carrier,
                 args.tls,
                 _suites(args.srtp),
+                outbound,
                 progress=progress,
             )
         print(summary)
@@ -622,13 +638,15 @@ example:
                     barge=args.barge_in,
                     case=behaviour,
                     tls=args.tls,
+                    call_uri=args.call,
+                    suites=_suites(args.srtp),
                 )
                 if args.case:
                     log |= {"case": args.case, "behaviour": args.behaviour}
             elif args.cmd == "case":
                 from rtpbench.cases import run
 
-                log = run(args.name, args.uri, args.seed, args.lines, args.proxy)
+                log = run(args.name, args.uri, args.seed, args.lines, args.proxy, args.outbound)
             else:
                 from rtpbench import speech
                 from rtpbench.caller import call, converse, speech_utterances

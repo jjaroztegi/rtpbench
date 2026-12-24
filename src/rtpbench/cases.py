@@ -676,6 +676,11 @@ class Wire:
         return srtp.Negotiation([(sent, m) for _, sent, m in self.msgs])
 
     @property
+    def outbound(self) -> bool:
+        """The agent placed the call: the caller here is the called side."""
+        return bool(self.log.get("outbound"))
+
+    @property
     def unopened(self) -> int:
         """SRTP packets no key in the SDP authenticated."""
         return sum(a.key is None for a in self.up_auth + self.down_auth)
@@ -745,15 +750,13 @@ def load(run: Path, profile: str = "clean") -> Wire:
     log = json.loads((run / "caller.json").read_text())
     agent_path = run / "agent.json"
     agent = json.loads(agent_path.read_text()) if agent_path.exists() else None
-    msgs: list[tuple[int, bool, sip.Message]] = []
-    me, port = "", log.get("rtp_port")
     grams = pcap.read(run / "caller.pcap")
-    for t, src, data in sip.captured(grams, run / "keys.log"):
-        msg = sip.parse(data)
-        if msg.get("call-id") != log.get("call_id"):
-            continue
-        me = me or src  # the caller sends the first message, its INVITE
-        msgs.append((t, src == me, msg))
+    seen = [(t, src, sip.parse(d)) for t, src, d in sip.captured(grams, run / "keys.log")]
+    seen = [x for x in seen if x[2].get("call-id") == log.get("call_id")]
+    # the first message, the INVITE, is from the caller, or from the agent if it placed the call
+    placed, outbound = seen[0][1] if seen else "", bool(log.get("outbound"))
+    me = next((src for _, src, _ in seen if (src != placed) == outbound), "")
+    msgs = [(t, src == me, msg) for t, src, msg in seen]
     # a request answered with a digest challenge or a 422 (and its 100, that response and the
     # ACK, which share its branch) left the agent as it was: judge the sequence as it would be
     # without credentials, or with the session interval the 422 asked for
@@ -761,7 +764,7 @@ def load(run: Path, profile: str = "clean") -> Wire:
     msgs = [x for x in msgs if x[2].branch not in challenged]
     # SRTP: opened with the keys the captured SDP gave, each side's for its own packets
     keys = srtp.Negotiation([(sent, m) for _, sent, m in msgs])
-    cap = analyze.split(grams, (me, port), keys)
+    cap = analyze.split(grams, (me, log.get("rtp_port")), keys)
     lacks = _untransferable(run)
     return Wire(log, agent, msgs, cap.up, cap.down, profile, cap.up_auth, cap.down_auth, lacks)
 
@@ -1426,18 +1429,25 @@ def check_seq_wrap(w: Wire) -> Result:
 
 
 def _reoffer(w: Wire) -> tuple[int, sip.Message] | None:
-    """The caller's first re-INVITE."""
+    """The caller's first re-INVITE: its first INVITE when the agent placed the call."""
     invites: dict[str, tuple[int, sip.Message]] = {}
     for t, out, m in w.msgs:
         if out and m.method == "INVITE":
             invites.setdefault(m.branch, (t, m))
-    return next(iter([*invites.values()][1:]), None)
+    return next(iter([*invites.values()][0 if w.outbound else 1 :]), None)
+
+
+def _first_sdp(w: Wire) -> tuple[int, sip.Message] | None:
+    """The caller's first SDP: its INVITE's offer, or its answer when the agent placed the
+    call."""
+    return w.find(lambda m: bool(sip.parse_sdp(m.body).port), sent=True)
 
 
 def check_codec_change_key(w: Wire) -> Result:
-    """As `check_codec_change`, the re-INVITE offering another SRTP key than the INVITE."""
+    """As `check_codec_change`, the re-INVITE offering another SRTP key than the caller's
+    SDP before it."""
     r = check_codec_change(w)
-    first, change = w.find(lambda m: m.method == "INVITE", sent=True), _reoffer(w)
+    first, change = _first_sdp(w), _reoffer(w)
     offers = [{key[: srtp.KEY] for _, _, key in _crypto(x[1])} for x in (first, change) if x]
     fresh = len(offers) == 2 and bool(offers[1]) and not offers[0] & offers[1]
     r.checks.insert(0, Check("re-INVITE offers a new master key", fresh or None))
@@ -1640,6 +1650,7 @@ class Case:
     # through it (it would hide what the case tests); else either way
     route: str = ""
     srtp: bool = False  # only with SRTP, whose keys and counters it tests
+    outbound: bool = False  # also when the agent places the call
 
     def behaviours(self) -> dict[str, Behaviour]:
         return {"good": self.good} | self.bad
@@ -1796,6 +1807,7 @@ CASES = {
             "declines": Behaviour(greet_s=0.5, reply_s=1.0, only=g711.PCMU),
         },
         route="direct",  # rtpengine transcodes a stale answer to the offered law
+        outbound=True,
     ),
     "codec-change-key": Case(
         codec_change_key,
@@ -1807,6 +1819,7 @@ CASES = {
         },
         route="direct",
         srtp=True,
+        outbound=True,
     ),
     "codec-change-wrap": Case(
         codec_change_wrap,
@@ -1818,12 +1831,14 @@ CASES = {
         },
         route="direct",
         srtp=True,
+        outbound=True,
     ),
     "seq-wrap": Case(
         seq_wrap,
         check_seq_wrap,
         Behaviour(greet_s=0.5, reply_s=1.0),
         {"rising-only": Behaviour(greet_s=0.5, reply_s=1.0, any_seq=False)},
+        outbound=True,
     ),
     "refer-lost": Case(
         refer_lost,
@@ -1855,36 +1870,49 @@ CASES = {
 NOT_STREAM = ("large-invite", "refer-lost", "bye-lost", "invite-retransmit")
 
 
-def names(carrier: bool, stream: bool = False, srtp: bool = False) -> list[str]:
-    """The cases to run by default with or without the carrier, over TCP or TLS or not, and with
-    SRTP or not."""
+def names(
+    carrier: bool, stream: bool = False, srtp: bool = False, outbound: bool = False
+) -> list[str]:
+    """The cases to run by default with or without the carrier, over TCP or TLS or not, with
+    SRTP or not, and with the agent placing the call or not."""
     skip = "direct" if carrier else "carrier"
     return [
         n
         for n, case in CASES.items()
-        if case.route != skip and not (stream and n in NOT_STREAM) and (srtp or not case.srtp)
+        if case.route != skip
+        and not (stream and n in NOT_STREAM)
+        and (srtp or not case.srtp)
+        and (case.outbound or not outbound)
     ]
 
 
 def run(
-    name: str, uri: str, seed: int, lines: Path | None = None, proxy: str | None = None
+    name: str,
+    uri: str,
+    seed: int,
+    lines: Path | None = None,
+    proxy: str | None = None,
+    outbound: bool = False,
 ) -> dict[str, Any]:
     """The caller side of a case; its log (with the error if the call failed). `lines`: a
     directory with the caller's own prompt.wav and transfer.wav (else corpus utterances).
-    `proxy`: where calls to other URIs (a transfer's) go, else to their own host."""
+    `proxy`: where calls to other URIs (a transfer's) go, else to their own host. `outbound`: the
+    agent at `uri` places the call."""
     said = {p.stem: speech.read_wav(p) for p in sorted(lines.glob("*.wav"))} if lines else {}
     calls: list[Session] = []
 
     def dial(to: str | None = None, **options: Any) -> Session:
         codecs = options.pop("codecs", CODECS)
+        options |= {"incoming": True} if outbound and not to else {}
         calls.append(Session(to or uri, codecs, proxy=proxy if to else None, **options))
         return calls[-1]
 
+    head = {"case": name} | ({"outbound": True} if outbound else {})
     try:
-        return {"case": name} | CASES[name].script(dial, seed, said)
+        return head | CASES[name].script(dial, seed, said)
     except sip.SipError as e:
         log = calls[0].meta(seed, False) if calls else {"seed": seed}
-        return {"case": name, "error": str(e)} | log
+        return head | {"error": str(e)} | log
 
 
 @functools.cache  # a run is judged as it ends, for the progress, and again for the summary
@@ -1938,13 +1966,14 @@ def srtp_faults(w: Wire) -> list[Check]:
 
 
 def no_media(w: Wire) -> Check | None:
-    """A real target answered and we sent RTP, but none came back: a failing check that says
-    where our offer asked for it."""
-    if w.agent is not None or not w.up or w.down or not w.find(_is_2xx_invite, sent=False):
+    """A call with a real target was answered and we sent RTP, but none came back: a failing check
+    that says where our SDP asked for it."""
+    answered = w.find(_is_2xx_invite, sent=w.outbound)
+    if w.agent is not None or not w.up or w.down or not answered:
         return None
-    offer = w.find(lambda m: m.method == "INVITE", sent=True)
-    addr = sip.parse_sdp(offer[1].body).ip if offer else "?"
-    why = f"none, while ours went out; our offer gave c=IN IP4 {addr}: {NO_MEDIA}"
+    first, what = _first_sdp(w), "answer" if w.outbound else "offer"
+    addr = sip.parse_sdp(first[1].body).ip if first else "?"
+    why = f"none, while ours went out; our {what} gave c=IN IP4 {addr}: {NO_MEDIA}"
     return Check("agent RTP arrived", False, why)
 
 
