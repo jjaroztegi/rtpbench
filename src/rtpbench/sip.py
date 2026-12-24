@@ -26,6 +26,9 @@ _COMPACT = {
     "m": "contact",
     "l": "content-length",
     "c": "content-type",
+    "b": "referred-by",  # RFC 3892
+    "r": "refer-to",  # RFC 3515
+    "x": "session-expires",  # RFC 4028
 }
 
 
@@ -452,16 +455,16 @@ def captured(grams: list[pcap.Datagram], keys: Path | None = None) -> list[tuple
     """Every SIP message in a capture, in capture order, with its time and sender: datagrams,
     and messages framed from the TCP streams (TLS ones decrypted with the key log `keys`)."""
     udp = [(g.t_ns, g.src, g.payload) for g in grams if not g.tcp and _SIP.match(g.payload)]
-    return sorted([*_over_tcp(tls.streams(grams, keys)), *udp])
+    return sorted([*_over_tcp(tls.streams(grams, keys)), *udp], key=lambda m: m[0])
 
 
 def _over_tcp(segs: list[pcap.Datagram]) -> list[tuple[int, str, bytes]]:
     """SIP messages in the TCP streams, framed by Content-Length (RFC 3261 18.3), each at the
-    capture time of the segment that brought its first byte."""
+    capture time from which its first byte could be read."""
     out = []
-    flows: dict[tuple[str, int, str, int], tuple[bytes, int]] = {}  # bytes not yet a message
+    flows: dict[tuple[str, int, str, int, int], tuple[bytes, int]] = {}  # not yet a message
     for g in segs:
-        flow = (g.src, g.sport, g.dst, g.dport)
+        flow = (g.src, g.sport, g.dst, g.dport, g.conn)
         buf, t = flows.get(flow, (b"", g.t_ns))
         buf, t = buf + g.payload, t if buf.strip(b"\r\n") else g.t_ns
         while True:

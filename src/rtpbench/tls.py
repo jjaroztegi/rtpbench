@@ -38,7 +38,7 @@ CIPHERS_12 = "ECDHE+AESGCM:ECDHE+CHACHA20"  # what the caller offers below TLS 1
 _HASHES = {"sha256": hashes.SHA256, "sha384": hashes.SHA384}
 _HANDSHAKE, _CHANGE_CIPHER_SPEC, _APPLICATION_DATA, _KEY_UPDATE = 22, 20, 23, 24
 
-Flow = tuple[str, int, str, int]
+Flow = tuple[str, int, str, int, int]  # source, destination, and which connection of theirs
 Records = list[tuple[int, int, bytes, bytes]]  # offset in the stream, type, header, fragment
 
 
@@ -54,20 +54,20 @@ def keylog(path: Path) -> dict[tuple[str, bytes], bytes]:
 
 def streams(grams: list[pcap.Datagram], keys: Path | None) -> list[pcap.Datagram]:
     """`pcap.streams(grams)`, but each TLS connection's application data in its place,
-    decrypted with the key log `keys`: one piece per record, at the capture time of the
-    segment that brought the record's first byte."""
+    decrypted with the key log `keys`: one piece per record, at the capture time from
+    which the record's first byte could be read."""
     segs = pcap.streams(grams)
     flows: dict[Flow, tuple[bytearray, list[int], list[int]]] = {}  # stream, offsets, times
     for g in segs:
         data, offs, times = flows.setdefault(
-            (g.src, g.sport, g.dst, g.dport), (bytearray(), [], [])
+            (g.src, g.sport, g.dst, g.dport, g.conn), (bytearray(), [], [])
         )
         offs.append(len(data))
         times.append(g.t_ns)
         data += g.payload
     clients = [f for f, (data, _, _) in flows.items() if _hello(data)]
     tls = {*clients, *map(_back, clients)}
-    out = [g for g in segs if (g.src, g.sport, g.dst, g.dport) not in tls]
+    out = [g for g in segs if (g.src, g.sport, g.dst, g.dport, g.conn) not in tls]
     secrets = keylog(keys) if keys and keys.exists() else {}
     for flow in clients:
         back = _back(flow)
@@ -77,12 +77,12 @@ def streams(grams: list[pcap.Datagram], keys: Path | None) -> list[pcap.Datagram
             for off, plain in pieces:
                 _, offs, times = flows[f]
                 t = times[bisect.bisect_right(offs, off) - 1]
-                out.append(pcap.Datagram(t, *f, plain, True))
+                out.append(pcap.Datagram(t, *f[:4], plain, True, conn=f[4]))
     return sorted(out, key=lambda g: g.t_ns)
 
 
 def _back(flow: Flow) -> Flow:
-    return flow[2], flow[3], flow[0], flow[1]
+    return flow[2], flow[3], flow[0], flow[1], flow[4]
 
 
 def _hello(data: bytes | bytearray) -> bool:

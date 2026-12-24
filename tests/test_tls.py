@@ -1,7 +1,9 @@
 import contextlib
+import itertools
 import ssl
 import struct
 import threading
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -104,6 +106,46 @@ def test_sip_read_back_from_a_tls_capture(
     (tmp_path / "keys.log").write_text("")
     with pytest.raises(ValueError, match="no keys"):
         sip.captured(grams, tmp_path / "keys.log")
+
+
+def test_tls_segments_out_of_order_still_decrypt(tmp_path: Path) -> None:
+    wire = _session(tmp_path, ssl.TLSVersion.TLSv1_3, None)
+    _pcap(tmp_path / "x.pcap", wire)
+    grams = pcap.read(tmp_path / "x.pcap")
+    want = [INVITE.render(), TRYING.render(), OK.render()]
+    first = {g.src: g for g in reversed(grams)}.values()
+    opened = [replace(g, t_ns=0, payload=b"", syn=True) for g in first]
+    overtaken = [i for i, (x, y) in enumerate(itertools.pairwise(grams)) if x.src == y.src]
+    assert len(overtaken) > 2
+    for i in overtaken:  # by the segment after it
+        x, y = grams[i : i + 2]
+        swapped = [replace(y, t_ns=x.t_ns), replace(x, t_ns=y.t_ns)]
+        got = sip.captured([*opened, *grams[:i], *swapped, *grams[i + 2 :]], tmp_path / "keys.log")
+        assert [data for _, _, data in got] == want
+
+
+@pytest.mark.parametrize("isn", [1 << 30, 3 << 30])
+def test_tls_connections_on_the_same_ports_each_decrypt(tmp_path: Path, isn: int) -> None:
+    """A proxy that dials the agent again from the port it dialled from before."""
+    grams: list[pcap.Datagram] = []
+    keys = ""
+    for n, name in enumerate(("a", "b")):
+        d = tmp_path / name
+        d.mkdir()
+        _pcap(d / "x.pcap", _session(d, ssl.TLSVersion.TLSv1_3, None))
+        got = [
+            replace(g, t_ns=g.t_ns + n * 10**9, seq=g.seq + n * isn)
+            for g in pcap.read(d / "x.pcap")
+        ]
+        client, server = got[0], next(g for g in got if g.src != got[0].src)
+        syns = [replace(g, t_ns=got[0].t_ns - 1, payload=b"", syn=True) for g in (client, server)]
+        # the first try at the second connection is refused: its SYN has no answer
+        refused = [replace(syns[0], seq=syns[0].seq - 1000)] * n
+        grams += [*refused, *syns, *got]
+        keys += (d / "keys.log").read_text()
+    (tmp_path / "keys.log").write_text(keys)
+    got_back = sip.captured(grams, tmp_path / "keys.log")
+    assert [data for _, _, data in got_back] == [INVITE.render(), TRYING.render(), OK.render()] * 2
 
 
 def test_rfc8448_client_application_data() -> None:

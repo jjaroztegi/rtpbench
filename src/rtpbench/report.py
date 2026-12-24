@@ -127,7 +127,8 @@ def _runs(times: list[int]) -> list[tuple[int, int]]:
 
 def _said(w: cases.Wire) -> list[tuple[int, int]]:
     """The caller's labelled speech, as captured."""
-    pkts = [(t, p) for t, p in w.up if p.pt == w.log.get("pt")]
+    # the source it was said on, as `Wire.said`: `ssrc-change` asks on its second
+    pkts = [(t, p) for t, p in w.up if (p.pt, p.ssrc) == (w.log.get("pt"), w.log.get("ssrc"))]
     if not pkts:
         return []
     st, s0 = analyze.stream(pkts, w.log["pt"]), w.log["seq0"]

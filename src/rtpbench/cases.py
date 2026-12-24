@@ -67,7 +67,6 @@ DECLINE_INFO = (405, 415, 469, 501)
 MEDIA_GAP_MS = 100  # agent RTP paused this long around a refresh: media was disturbed
 LARGE = 1300  # bytes: a request larger than this MUST go over TCP (RFC 3261 18.1.1)
 PADDING = 820  # bytes of header that take an INVITE (~560) past LARGE, under one 1500 MTU
-PTIME_MS = rtp.FRAME / 8
 # a first RTP seq that wraps 3 s into the call, not after up to 22 minutes; SRTP senders SHOULD
 # start in the lower half (RFC 4568 6.4), lest a receiver that missed every packet before the wrap
 # miss that too: here it misses it only if 3 s of packets are lost
@@ -845,15 +844,16 @@ def check_cancel(w: Wire) -> Result:
         return r
     t = cancel[0]
     ok = w.find(_final("CANCEL"), sent=False)
-    r.checks.append(
-        Check(
-            "CANCEL answered 2xx", ok is not None and ok[1].status < 300, ok[1].first if ok else ""
-        )
-    )
     final = w.find(_final("INVITE"), sent=False)
+    # the call was answered while the CANCEL was on its way
+    crossed = bool(final and ok and final[1].status < 300 and final[0] < ok[0])
+    status = ok[1].status if ok else 0
+    # the 2xx to the INVITE ended the transaction to cancel: 481 is a right answer
+    good = None if crossed and status == 481 else 200 <= status < 300
+    r.checks.append(Check("CANCEL answered 2xx", good, ok[1].first if ok else ""))
     if final is None:
         r.checks.append(Check("INVITE ended 487", False, "no final response"))
-    elif final[1].status < 300 and ok is not None and final[0] < ok[0]:
+    elif crossed:
         r.checks.append(Check("INVITE ended 487", None, "answered before the CANCEL arrived"))
     else:
         r.checks.append(Check("INVITE ended 487", final[1].status == 487, final[1].first))
@@ -1267,7 +1267,7 @@ def check_timer(w: Wire) -> Result:
     if not ok or not expires:
         return r
     interval = int(expires.split(";")[0])
-    kept = sip.param(expires, "refresher") == "uac" and "timer" in ok[1].get("require")
+    kept = sip.param(expires, "refresher").lower() == "uac" and "timer" in tags
     r.checks.append(Check("refresher=uac kept, Require: timer", kept, expires))
     invites: dict[str, tuple[int, sip.Message]] = {}
     for t, out, m in w.msgs:
@@ -1317,9 +1317,10 @@ def _refreshed(w: Wire, r: Result, sent: tuple[int, sip.Message]) -> int | None:
         _silent_refresh(w, r, t, resp[0], end)
         return resp[0]
     ssrcs = len({p.ssrc for _, p in near})
+    ptime_ms = statistics.mode(len(p.payload) for _, p in near) / 8 if near else 0
     skipped = max(
         (
-            analyze.signed(b.ts - a.ts, 32) / 8 - analyze.signed(b.seq - a.seq, 16) * PTIME_MS
+            analyze.signed(b.ts - a.ts, 32) / 8 - analyze.signed(b.seq - a.seq, 16) * ptime_ms
             for a, b in itertools.pairwise(p for _, p in near)
         ),
         default=0.0,

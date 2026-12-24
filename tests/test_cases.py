@@ -124,14 +124,22 @@ def msg(first: str, cseq: str) -> sip.Message:
 
 
 @pytest.mark.parametrize(
-    ("answered_at", "verdict"), [(5, "inconclusive"), (3000, "fail"), (None, "pass")]
+    ("answered_at", "cancel", "verdict"),
+    [
+        (5, "200 OK", "inconclusive"),
+        (5, "481 X", "inconclusive"),  # the 2xx had ended the INVITE's transaction
+        (5, "500 X", "fail"),
+        (3000, "200 OK", "fail"),
+        (None, "200 OK", "pass"),
+        (None, "481 X", "fail"),
+    ],
 )
-def test_cancel_race_is_not_a_failure(answered_at: int | None, verdict: str) -> None:
+def test_cancel_race_is_not_a_failure(answered_at: int | None, cancel: str, verdict: str) -> None:
     final = msg("SIP/2.0 200 OK", "1 INVITE") if answered_at else msg("SIP/2.0 487 X", "1 INVITE")
     msgs = [
         (0, True, msg("CANCEL sip:a SIP/2.0", "1 CANCEL")),
         (answered_at or 2, False, final),
-        (10, False, msg("SIP/2.0 200 OK", "1 CANCEL")),
+        (10, False, msg(f"SIP/2.0 {cancel}", "1 CANCEL")),
     ]
     w = Wire({}, None, sorted(msgs, key=lambda m: m[0]), [], [])
     assert check_cancel(w).verdict == verdict
@@ -289,6 +297,20 @@ def test_refresh_media_must_go_on(stops_at: float | None, calm: bool) -> None:
     assert cases._refreshed(w, r, (s, refresh)) == s + 10**6
     media = next(c for c in r.checks if c.name == "media undisturbed by the refresh")
     assert media.ok is calm, media.detail
+
+
+def test_lost_packets_of_60_ms_do_not_disturb_the_media() -> None:
+    via = [("Via", "SIP/2.0/UDP h;branch=b1"), ("CSeq", "2 INVITE")]
+    refresh = sip.Message("INVITE sip:a SIP/2.0", via, sip.sdp("10.0.0.1", 4000, [0]))
+    ok = sip.Message("SIP/2.0 200 OK", via, sip.sdp("10.0.0.2", 5000, [0]))
+    s = 1_000_000_000
+    down = [(n * 60_000_000, rtp.Packet(0, n, n * 480, 7, False, bytes(480))) for n in range(100)]
+    del down[55:57]  # just after the refresh
+    w = Wire({"pt": 0}, None, [(3 * s, True, refresh), (3 * s + 10**6, False, ok)], [], down)
+    r = Result()
+    cases._refreshed(w, r, (3 * s, refresh))
+    media = next(c for c in r.checks if c.name == "media undisturbed by the refresh")
+    assert media.ok, media.detail
 
 
 @pytest.mark.parametrize(("speaks", "calm"), [(True, True), (False, False)])
@@ -476,6 +498,12 @@ def test_invite_copy(answers: list[tuple[int, str, str]], verdict: str) -> None:
     assert cases.check_invite_retransmit(w).verdict == verdict
 
 
+def test_refer_to_in_its_compact_form() -> None:
+    refer = sip.Message("REFER sip:caller@x SIP/2.0", [("r", "<sip:operator@y>")])
+    r = cases.check_refer(Wire({"pt": 0, "ssrc": 0}, None, [(1, False, refer)], [], []))
+    assert next(c for c in r.checks if c.name.startswith("Refer-To")).ok
+
+
 @pytest.mark.parametrize(
     ("frag", "verdict"),
     [("200 OK", "pass"), ("408 Request Timeout", "inconclusive"), ("", "pass")],
@@ -519,6 +547,22 @@ def test_timer_without_the_extension_is_unsupported() -> None:
     broken = cases.check_timer(Wire({"pt": 0}, None, [(1, True, invite), (2, False, ok)], [], []))
     assert broken.verdict == "fail"
     assert cases.expected("unsupported") == "unsupported"
+
+
+@pytest.mark.parametrize(
+    ("name", "refresher", "option"),
+    [
+        ("Session-Expires", "uac", "timer"),
+        ("x", "uac", "timer"),
+        ("Session-Expires", "UAC", "100rel, Timer"),
+    ],
+)
+def test_a_timer_taken_in_any_spelling(name: str, refresher: str, option: str) -> None:
+    invite = sip.Message("INVITE sip:agent@x SIP/2.0", [("CSeq", "1 INVITE"), *cases.TIMER])
+    took = [(name, f"90;refresher={refresher}"), ("Require", option)]
+    ok = sip.Message("SIP/2.0 200 OK", [("CSeq", "1 INVITE"), *took])
+    r = cases.check_timer(Wire({"pt": 0}, None, [(1, True, invite), (2, False, ok)], [], []))
+    assert [c.ok for c in r.checks[:2]] == [True, True]
 
 
 def _info_call(status: str | None) -> Wire:
@@ -689,3 +733,36 @@ def test_a_new_srtp_key_is_kept_only_if_the_agent_takes_it(
     s.reinvite()
     assert offered[0] != before  # the new key; then the one in use
     assert offered[1] == s.tx.master == (offered[0] if status == 200 else before)
+
+
+def test_srtp_after_a_codec_change_on_a_new_source_of_60_ms_packets() -> None:
+    """An agent whose seq wrapped answers with a new key and goes on as a new source: a seq of
+    its own, its rollover counter at 0, 60 ms packets and a short last one. Every packet opens,
+    a late one of the old source with the old key, and the new audio is timed by its packets."""
+    suite = "AES_CM_128_HMAC_SHA1_80"
+    old, new = (srtp.master()[suite] for _ in range(2))
+    crypto = [srtp.line(1, suite, key) for key in (old, new)]
+    offer = sip.sdp("10.0.0.1", 4000, [0], crypto=[srtp.line(1, suite, srtp.master()[suite])])
+    msgs = [(True, offer), *((False, sip.sdp("10.0.0.2", 4000, [0], crypto=[c])) for c in crypto)]
+    ms = 1_000_000
+
+    def sent(t: int, key: bytes, ssrc: int, index: int, pt: int, size: int) -> pcap.Datagram:
+        packet = rtp.pack(pt, index & 0xFFFF, index * size, ssrc, b"\xd5" * size)
+        data = srtp.Context(suite, key).protect(packet, index)
+        return pcap.Datagram(t * ms, "b", 1, "a", 4000, data)
+
+    grams = [sent(20 * k, old, 1, 65536 - 25 + k, g711.PCMU, 160) for k in range(50)]
+    late = grams.pop()
+    sizes = [480] * 20 + [87]
+    grams += [sent(1000 + 60 * k, new, 2, 40000 + k, g711.PCMA, n) for k, n in enumerate(sizes)]
+    grams.insert(50, pcap.Datagram(1001 * ms, "b", 1, "a", 4000, late.payload))
+    rings = srtp.keyrings(msgs)
+    assert rings is not None
+    cap = analyze.split(grams, ("a", 4000), rings)
+    assert (len(cap.down), rings[1].failed) == (len(grams), 0)
+    assert [key for _, key in cap.keys] == [old] * 49 + [new, old] + [new] * 20
+    assert sorted(analyze.unwrap(cap.down)) == list(range(len(grams)))
+    audio = Wire({"pt": g711.PCMA}, None, [], [], cap.down, keys=cap.keys).audio
+    assert audio is not None
+    assert len(audio.pcm) == sum(sizes)
+    assert audio.time(480 * 20 + 86, later=False) == (1000 + 60 * 20) * ms + 86 * analyze.S

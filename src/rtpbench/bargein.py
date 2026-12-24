@@ -18,11 +18,11 @@ the agent's reply before its cut that reached the caller.
 
 import json
 import random
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
 from rtpbench import analyze, detect, speechcal
-from rtpbench.rtp import FRAME
 
 KINDS = ("interrupt", "backchannel", "cough")
 GAP_NS = 1_000_000_000  # silence that ends the agent's speech
@@ -63,7 +63,7 @@ def _segments(st: analyze.Stream, found: list[speechcal.Span], packet: bool) -> 
     segs: list[list[int]] = []
     for a, b in found:
         if packet:
-            on, end = st.times[a // FRAME], st.times[(b - 1) // FRAME]
+            on, end = st.times[st.slot(a)], st.times[st.slot(b - 1)]
         else:
             on, end = st.time(a, True), st.time(b - 1, False)
         if on is None or end is None:
@@ -134,6 +134,13 @@ def turns(run: Path) -> list[dict[str, Any]]:
                     rec["truth_ms"] = (heard[1] - said[0]) / 1e6
         out.append(rec)
     return out
+
+
+def unanswered(run: Path) -> Counter[str]:
+    """Interjections planned after a prompt the agent never answered, by kind: with no speech to
+    cut into, the caller did not make them, and `turns` has no record of them."""
+    log = json.loads((run / "caller.json").read_text())
+    return Counter(t["kind"] for t in log.get("turns", []) if not t.get("speech"))
 
 
 def summarize(runs: dict[str, list[Path]]) -> str:
@@ -250,6 +257,8 @@ def pooled(runs: dict[str, list[Path]], steps: list[dict[str, Any]] | None = Non
         [kind, clip, WORDS.get(clip, ""), *(_share(clips[kind, clip].get(p)) for p in runs)]
         for kind, clip in order
     ]
+    silent = {p: n for p, dirs in runs.items() if (n := sum(unanswered(d).total() for d in dirs))}
+    never = ", ".join(f"{p} {n}" for p, n in silent.items())
     return (
         "Barge-in: whether the agent stopped within 2 s of the interjection's onset, and its stop "
         "time (ms, gate, wire) when it did, every turn of every run. True value = measured - "
@@ -260,6 +269,7 @@ def pooled(runs: dict[str, list[Path]], steps: list[dict[str, Any]] | None = Non
         + "\nPer clip: stopped / turns, over the same turns, and those left out as ended before; "
         "interruptions are the caller's lines (--lines), backchannels and coughs the corpus's.\n\n"
         + analyze._table(["interjection", "clip", "words", *runs], per_clip)
+        + (f"\nPrompts the agent never answered, not counted above: {never}.\n" if never else "")
         + "\nEach turn: a line of PROFILE/REPEAT/barge-in/turns.jsonl (results.json holds "
         "the cases only; rtpbench check gathers the turns into check.json).\n"
     )
