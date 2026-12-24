@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from rtpbench import analyze, cases, g711, rtp, sip
+from rtpbench import analyze, cases, g711, pcap, rtp, sip, srtp
 from rtpbench.agent import BUSY, OPERATOR, Responder, operator
 from rtpbench.caller import Session
 from rtpbench.cases import FLOOR_PACKETS, Check, Result, Script, Wire, _floor, check_cancel
@@ -624,3 +624,68 @@ def test_untransferable_only_when_no_session_offered_a_callable_tool(tmp_path: P
     assert sessions({"tools": ["transfer_to_agent"]}) == ""  # logged before the key existed
     log.unlink()
     assert cases._untransferable(run) == ""
+
+
+def test_srtp_after_a_codec_change_opens_with_the_answers_key() -> None:
+    """The agent's packets after the 2xx count only with the key it gave, their rollover counter
+    going on: not with its old key, though the call's SDP has that too, nor unopened."""
+    suite = "AES_CM_128_HMAC_SHA1_80"
+    old, new, ours = (srtp.master()[suite] for _ in range(3))
+
+    def body(pt: int, key: bytes) -> bytes:
+        return sip.sdp("10.0.0.1", 4000, [pt], crypto=[srtp.line(1, suite, key)])
+
+    first, change = (
+        sip.Message(
+            "INVITE sip:agent@x SIP/2.0",
+            [("Via", f"SIP/2.0/UDP x;branch=z9hG4bK{n}"), ("CSeq", f"{n} INVITE")],
+            body(pt, ours),
+        )
+        for n, pt in ((1, g711.PCMU), (2, g711.PCMA))
+    )
+    msgs = [(0, True, first), (1, False, sip.response(first, 200, "OK", "t", body(0, old)))]
+    msgs += [(10**9, True, change), (10**9 + 1, False, sip.response(change, 200, "OK", "t"))]
+    msgs[-1][2].body = body(g711.PCMA, new)
+    seq0 = 65536 - 25  # wraps before the change, at 1 s
+
+    def judged(key: bytes, index: int) -> bool | None:
+        grams = []
+        for k in range(100):
+            before = k < 50
+            pt, master = (g711.PCMU, old) if before else (g711.PCMA, key)
+            packet = rtp.pack(pt, (seq0 + k) & 0xFFFF, k * 160, 1, b"\xd5" * 160)
+            data = srtp.Context(suite, master).protect(packet, seq0 + k - (0 if before else index))
+            grams.append(pcap.Datagram(k * 20_000_000, "b", 1, "a", 4000, data))
+        rings = srtp.keyrings([(sent, m.body) for _, sent, m in msgs])
+        cap = analyze.split(grams, ("a", 4000), rings)
+        log = {"pt": g711.PCMA, "ssrc": 0, "srtp": suite}
+        r = cases.check_codec_change(Wire(log, None, msgs, cap.up, cap.down, keys=cap.keys))
+        return next(c.ok for c in r.checks if c.name == "agent SRTP opens with the answer's key")
+
+    assert judged(new, 0)
+    assert judged(old, 0) is False
+    assert judged(new, 1 << 16) is False  # its rollover counter at 0 again
+
+
+@pytest.mark.parametrize("status", [200, 488])
+def test_a_new_srtp_key_is_kept_only_if_the_agent_takes_it(
+    status: int, pair: tuple[socket.socket, socket.socket], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    suite = "AES_CM_128_HMAC_SHA1_80"
+    monkeypatch.setenv("RTPBENCH_SRTP", suite)
+    a, _ = pair
+    s = Session(f"sip:agent@127.0.0.1:{a.getsockname()[1]}", (g711.PCMU,))
+    answer = sip.sdp("127.0.0.1", 4000, [0], crypto=[srtp.line(1, suite, srtp.master()[suite])])
+    s._srtp(sip.parse_sdp(answer))
+    assert s.tx is not None
+    before, offered = s.tx.master, []
+
+    def request(method: str, body: bytes, headers: object = None) -> sip.Message:
+        offered.append(srtp.parse(sip.parse_sdp(body).crypto[0])[2])
+        return sip.Message(f"SIP/2.0 {status} X")
+
+    monkeypatch.setattr(s, "request", request)
+    s.reinvite(pt=g711.PCMA, rekey=True)
+    s.reinvite()
+    assert offered[0] != before  # the new key; then the one in use
+    assert offered[1] == s.tx.master == (offered[0] if status == 200 else before)

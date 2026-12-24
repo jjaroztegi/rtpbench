@@ -15,7 +15,7 @@ from typing import Any
 
 from rtpbench import bargein, g711, sip, speech, srtp, tls
 from rtpbench.clock import CLOCK
-from rtpbench.rtp import FRAME, PTIME_NS, SAMPLE_NS, Frame, Packet, Receiver, Sender
+from rtpbench.rtp import FRAME, PTIME_NS, SAMPLE_NS, Frame, Packet, Receiver, Sender, first_seq
 from rtpbench.voice import GATE, RATE, voice
 
 LEAD_SECONDS = 1.0
@@ -141,6 +141,7 @@ class Session:
         dtmf: bool = False,
         proxy: str | None = None,
         tcp: bool = False,
+        seq0: int | None = None,
     ) -> None:
         host, port = parse_uri(proxy or uri)  # an outbound proxy takes it whatever its URI
         # hosts as the router resolved them (RTPBENCH_RESOLVE, HOST=IP,...): a name on the
@@ -192,7 +193,8 @@ class Session:
         self.lost: list[sip.Message] = []
         self.remote_bye = False
         self.addr, self.pt = ("", 0), 0
-        self.seq0, self.ssrc = secrets.randbelow(1 << 16), secrets.randbelow(1 << 32)
+        self.seq0 = first_seq(bool(self.offered)) if seq0 is None else seq0
+        self.ssrc = secrets.randbelow(1 << 32)
         self.media: tuple[Sender, Receiver] | None = None
         try:
             self.dialog.send(self.invite)
@@ -434,15 +436,21 @@ class Session:
         conn: str | None = None,
         offer: bool = True,
         pt: int | None = None,
+        rekey: bool = False,
     ) -> sip.Message | None:
         """Offer the call's codec again, `direction` (sendonly, inactive: hold; sendrecv
         unchanged: a refresh, same SDP version; "": no attribute); `conn` 0.0.0.0 holds the RFC
         2543 way; `pt` offers that codec alone instead (a codec change: the media switches to it
-        on a 2xx); `offer` False sends no SDP (the 2xx offers, the ACK answers). The response."""
+        on a 2xx); `rekey` offers a new SRTP key of ours (likewise: we send with it from the 2xx
+        on, our rollover counter going on, RFC 3711 3.3.1); `offer` False sends no SDP (the 2xx
+        offers, the ACK answers). The response."""
         hold = direction not in ("sendrecv", "") or conn == "0.0.0.0"
-        if hold or self.held or pt is not None:
+        if hold or self.held or pt is not None or rekey:
             self.origin = (self.origin[0], self.origin[1] + 1)
         self.held = hold
+        kept = self.keys
+        if rekey:
+            self.keys = srtp.master()
         port = self.rtp.getsockname()[1]
         codec = self.pt if pt is None else pt
         sdp = sip.sdp(
@@ -455,7 +463,14 @@ class Session:
             crypto=self._crypto(),
         )
         resp = self.request("INVITE", sdp if offer else b"", headers)
-        if pt is not None and resp is not None and resp.status < 300:
+        taken = resp is not None and resp.status < 300
+        if rekey and self.suite and taken:
+            self.tx = srtp.Context(self.suite, self.keys[self.suite])
+            if self.media:
+                self.media[0].srtp = self.tx
+        elif rekey:
+            self.keys = kept
+        if pt is not None and taken:
             self.pt = pt
             if self.media:
                 self.media[0].pt = pt
@@ -475,7 +490,7 @@ class Session:
         media (random SSRC, seq and timestamp origin, marker); `meta` describes the new one."""
         assert self.media is not None
         sender = self.media[0]
-        ssrc, seq = secrets.randbelow(1 << 32), secrets.randbelow(1 << 16)
+        ssrc, seq = secrets.randbelow(1 << 32), first_seq(bool(self.offered))
         sender.switch(ssrc, seq, secrets.randbelow(1 << 32))
         self.wait(lambda: sender.switched is not None, 1.0)
         assert sender.switched is not None

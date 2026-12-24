@@ -27,7 +27,7 @@ from typing import Any
 
 from rtpbench import bargein, g711, sip, speech, srtp
 from rtpbench.clock import CLOCK
-from rtpbench.rtp import FRAME, PTIME_NS, SAMPLE_NS, Frame, Packet, Receiver, Sender
+from rtpbench.rtp import FRAME, PTIME_NS, SAMPLE_NS, Frame, Packet, Receiver, Sender, first_seq
 from rtpbench.voice import GATE, voice
 
 HANGOVER_NS = 200_000_000  # silence that ends a caller turn
@@ -85,6 +85,15 @@ class Behaviour:
     zero_hold: bool = True  # an offer with c=0.0.0.0 holds (RFC 3264 8.4); else keep sending
     reoffer: bool = True  # offer in the 2xx to a re-INVITE without SDP; else a 2xx without SDP
     recodec: bool = True  # take a re-INVITE's other G.711 law; else answer the old one (stale)
+    any_seq: bool = True  # hear the caller across a wrap of its RTP seq; else only a rising one
+    seq0: int | None = None  # the first RTP seq we send; else random
+    # SRTP, on a re-INVITE that changes the codec
+    rekey: bool = True  # hear with the caller's new key; else go on with the old one
+    # our key: the "same", or in the answer a "new" one, or a new one we do not send with ("stale")
+    own_key: str = "same"
+    # rollover counters "kept" (RFC 3711 3.3.1); else at 0 again, as in a session set up afresh:
+    # the caller's ("hear") or ours ("send")
+    roc: str = "kept"
     tcp: bool = True  # listen on TCP too (RFC 3261 18: every element MUST); else UDP only
     busy: bool = False  # 486 Busy Here to the INVITE (the operator of a failed transfer)
     # resend our own requests (REFER, BYE) until answered (timer E, RFC 3261 17.1.2.2); else once
@@ -325,6 +334,7 @@ class Uas:
         self.late = False  # the INVITE had no offer: ours goes in the 2xx, theirs in the ACK
         self.seq0 = 0
         self.heard_ssrc: int | None = None
+        self.heard_seq = 0  # the highest yet
         self.replied = False
         self.dialog: sip.Dialog | None = None  # for requests of our own (REFER, BYE)
         self.refer: sip.Message | None = None
@@ -481,7 +491,7 @@ class Uas:
             self._media(offer)
 
     def _prepare(self, remote: sip.Sdp) -> None:
-        self.seq0 = secrets.randbelow(1 << 16)
+        self.seq0 = first_seq(_savp(remote)) if self.case.seq0 is None else self.case.seq0
         self.responder = r = self.make(self.pt, self.seq0)
         r.clock, r.events = self.case.clock, remote.dtmf
         r.dtmf_ns = None if self.case.dtmf_s is None else round(self.case.dtmf_s * 1e9)
@@ -500,12 +510,29 @@ class Uas:
         tag, suite, key = pick
         if self.tx is None:
             self.suite, self.tx = suite, srtp.Context(suite, self.keys[suite])
-        if self.rx is None or self.rx.master != key:
-            self.rx = srtp.Context(suite, key, self.rx.state if self.rx else None)
-            for t in self.threads:
-                if isinstance(t, Receiver):
-                    t.srtp = self.rx
+        if self.rx is None or (self.rx.master != key and self.case.rekey):
+            self._hear_with(srtp.Context(suite, key, self.rx.state if self.rx else None))
         return [srtp.line(tag, suite, self.keys[suite])]
+
+    def _hear_with(self, rx: srtp.Context) -> None:
+        self.rx = rx
+        for t in self.threads:
+            if isinstance(t, Receiver):
+                t.srtp = rx
+
+    def _resecure(self) -> None:
+        """What becomes of the SRTP session when the codec changes, before our answer: our key
+        and the rollover counters, as the case says."""
+        if self.suite is None or self.rx is None or self.sender is None:
+            return
+        if self.case.own_key != "same":
+            self.keys = srtp.master()
+        if self.case.own_key == "new":
+            self.sender.srtp = self.tx = srtp.Context(self.suite, self.keys[self.suite])
+        if self.case.roc == "hear":
+            self._hear_with(srtp.Context(self.suite, self.rx.master))
+        elif self.case.roc == "send":
+            self.sender.seq0 -= 1 << 16  # it wrapped once: the same seqs at rollover counter 0
 
     def _media(self, remote: sip.Sdp) -> None:
         """Start sending to and hearing the far end of the negotiated session."""
@@ -531,6 +558,9 @@ class Uas:
         self.heard_ssrc = pkt.ssrc if self.heard_ssrc is None else self.heard_ssrc
         if pkt.ssrc != self.heard_ssrc and not self.case.any_ssrc:
             return
+        if pkt.seq < self.heard_seq and not self.case.any_seq:
+            return
+        self.heard_seq = max(self.heard_seq, pkt.seq)
         assert self.responder is not None
         self.responder.on_packet(arrival, pkt)
 
@@ -576,6 +606,7 @@ class Uas:
                 self.responder.recodec(law)
                 if self.sender:
                     self.sender.pt = law
+                self._resecure()
             with self.responder.lock:
                 sending = direction in ("sendrecv", "sendonly") and self.case.refresh
                 self.responder.sending = sending and not (zero and self.case.zero_hold)

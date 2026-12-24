@@ -7,7 +7,8 @@ dials (from any address, no auth: LiveKit wants a number, addresses or auth) and
 that puts each call in its own room, as LiveKit's SIP docs create them.
 
 Env: AZURE_OPENAI_ENDPOINT, AZURE_OPENAI_API_KEY, AZURE_OPENAI_DEPLOYMENT, TRANSFER_TO,
-LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET.
+LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET; RTPBENCH_SRTP, when set, has the trunk take
+SRTP (off by default in LiveKit).
 """
 
 import asyncio
@@ -93,11 +94,10 @@ async def setup() -> None:
                 break
             except Exception:
                 await asyncio.sleep(1)
-        await lk.sip.create_inbound_trunk(
-            api.CreateSIPInboundTrunkRequest(
-                trunk=api.SIPInboundTrunkInfo(name="rtpbench", numbers=[NUMBER])
-            )
-        )
+        trunk = api.SIPInboundTrunkInfo(name="rtpbench", numbers=[NUMBER])
+        if os.environ.get("RTPBENCH_SRTP"):
+            trunk.media_encryption = api.SIPMediaEncryption.SIP_MEDIA_ENCRYPT_ALLOW
+        await lk.sip.create_inbound_trunk(api.CreateSIPInboundTrunkRequest(trunk=trunk))
         rule = api.SIPDispatchRule(
             dispatch_rule_individual=api.SIPDispatchRuleIndividual(room_prefix="call-")
         )

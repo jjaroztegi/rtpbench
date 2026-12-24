@@ -193,6 +193,7 @@ it, with the addresses it saw and, captured whole without SRTP, the call audio.
 ```sh
 uv run --extra vad rtpbench target 'sip:agent@agent.example.com;transport=tls' --srtp
 uv run --extra vad rtpbench target sips:agent@agent --network myagent_default --ca agent-ca.pem
+uv run --extra vad rtpbench target livekit --mock --srtp --only codec-change,codec-change-wrap
 uv run --extra vad rtpbench cases --tls --srtp
 ```
 
@@ -228,7 +229,10 @@ captured SIP and opens each side's packets with that side's key, its rollover co
 per SSRC (RFC 3711 3.3.1); packets that none authenticates are left out, and the summary counts
 them. Over plain SIP the keys are in the capture in the clear, and with TLS anyone with
 `keys.log` reads them: they protect only that test call. `conditions.json` records the suites
-offered (`srtp`); each call's `caller.json`, the one taken.
+offered (`srtp`); each call's `caller.json`, the one taken. Of the bundled targets only `livekit`
+takes SRTP from the caller itself (its trunk then allows media encryption, which LiveKit has off
+by default); the others, through the carrier. Two cases run with `--srtp` only
+([cases](cases.md)).
 
 ## Mock engine
 

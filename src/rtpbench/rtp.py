@@ -1,5 +1,6 @@
 """RTP packets and a 20 ms media clock with kernel receive timestamps."""
 
+import secrets
 import socket
 import struct
 import threading
@@ -43,6 +44,12 @@ def parse(data: bytes) -> Packet | None:
     if start > end:
         return None
     return Packet(b1 & 0x7F, seq, ts, ssrc, bool(b1 & 0x80), data[start:end])
+
+
+def first_seq(secure: bool) -> int:
+    """A random first sequence number (RFC 3550 5.1); for SRTP (`secure`) in the lower half, so a
+    receiver that misses the first packets cannot miss a wrap with them (RFC 4568 6.4)."""
+    return secrets.randbelow(1 << (15 if secure else 16))
 
 
 @dataclass(frozen=True, slots=True)

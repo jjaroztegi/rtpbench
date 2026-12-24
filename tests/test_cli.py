@@ -176,3 +176,22 @@ def test_report_refuses_an_agent_pcap_it_cannot_read(
     assert side.read_bytes() == header
     cli.main(["report", str(tmp_path), "--agent-pcap", str(side)])  # its own copy again
     assert side.read_bytes() == header
+
+
+@pytest.mark.parametrize(
+    ("args", "says"),
+    [
+        ("target ava --srtp", "with a URI or livekit"),
+        ("target livekit --tls", "--tls: with a URI"),
+        ("cases --only codec-change-wrap", "only with --srtp"),
+        ("target livekit --carrier --srtp --only codec-change-key", "not with --carrier"),
+    ],
+)
+def test_srtp_where_it_cannot_be_tested_is_refused(
+    args: str, says: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(args.split())
+    assert says in " ".join(capsys.readouterr().err.split())
+    assert "codec-change-wrap" not in cases.names(carrier=False)
+    assert "codec-change-wrap" in cases.names(carrier=False, srtp=True)

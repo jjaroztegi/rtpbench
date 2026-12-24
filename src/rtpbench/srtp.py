@@ -163,15 +163,16 @@ class Keyring:
         self.contexts = [Context(s, k, state) for s, k in dict.fromkeys(keys)]
         self.bound: dict[int, Context] = {}
         self.failed = 0  # packets that no key opened
+        self.key: bytes | None = None  # the master key that opened the last packet, if one did
 
     def open(self, data: bytes) -> bytes | None:
         ssrc = struct.unpack_from("!I", data, 8)[0] if len(data) >= 12 else 0
         first = [self.bound[ssrc]] if ssrc in self.bound else []
         for ctx in [*first, *(c for c in self.contexts if c not in first)]:
             if (plain := ctx.open(data)) is not None:
-                self.bound[ssrc] = ctx
+                self.bound[ssrc], self.key = ctx, ctx.master
                 return plain
-        self.failed += 1
+        self.failed, self.key = self.failed + 1, None
         return None
 
 

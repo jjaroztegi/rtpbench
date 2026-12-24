@@ -26,7 +26,7 @@ import re
 import statistics
 from collections import Counter
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -52,6 +52,8 @@ Timed = list[tuple[int, rtp.Packet]]
 class Capture:
     up: Timed  # caller -> agent
     down: Timed  # agent -> caller
+    # SRTP: when each of the agent's packets came and the master key that opened it, if one did
+    keys: list[tuple[int, bytes | None]] = field(default_factory=list)
 
 
 def load(path: Path, port: int | None = None) -> Capture:
@@ -69,7 +71,8 @@ def load(path: Path, port: int | None = None) -> Capture:
         sdp = next(s for s in sdps if s.port)
         me = (sdp.ip, sdp.port)
     cap = split(grams, me, rings, port is not None)
-    return Capture(*([x for x in s if x[1].pt in g711.NAMES] for s in (cap.up, cap.down)))
+    up, down = ([x for x in s if x[1].pt in g711.NAMES] for s in (cap.up, cap.down))
+    return Capture(up, down, cap.keys)
 
 
 def split(
@@ -84,15 +87,19 @@ def split(
     `rings` (the caller's packets', the agent's)."""
     up: Timed = []
     down: Timed = []
+    keys: list[tuple[int, bytes | None]] = []
     for g in grams:
         sent = (g.src, g.sport) == me
         if g.tcp or not (sent or (g.dst, g.dport) == me):
             continue
         from_caller = sent == caller
         data = rings[not from_caller].open(g.payload) if rings else g.payload
+        head = rtp.parse(g.payload) if rings and not from_caller else None
+        if rings and head and not 64 <= head.pt <= 95:  # RTCP on the RTP port (RFC 5761 4)
+            keys.append((g.t_ns, rings[1].key))
         if data is not None and (p := rtp.parse(data)) is not None:
             (up if from_caller else down).append((g.t_ns, p))
-    return Capture(up, down)
+    return Capture(up, down, keys)
 
 
 def signed(diff: int, bits: int) -> int:

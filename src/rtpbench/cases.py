@@ -68,6 +68,10 @@ MEDIA_GAP_MS = 100  # agent RTP paused this long around a refresh: media was dis
 LARGE = 1300  # bytes: a request larger than this MUST go over TCP (RFC 3261 18.1.1)
 PADDING = 820  # bytes of header that take an INVITE (~560) past LARGE, under one 1500 MTU
 PTIME_MS = rtp.FRAME / 8
+# a first RTP seq that wraps 3 s into the call, not after up to 22 minutes; SRTP senders SHOULD
+# start in the lower half (RFC 4568 6.4), lest a receiver that missed every packet before the wrap
+# miss that too: here it misses it only if 3 s of packets are lost
+WRAP_SEQ = 65536 - 150
 DTMF_MAX_MS = 5000  # an agent that heard the digit says something within this
 RETAKE_MAX_MS = 5000  # likewise an agent taking the call back after a failed transfer
 REPLY_MAX_MS = 10000  # an agent that heard the question replies by then (AIVC CE slowest: 8.2 s)
@@ -605,17 +609,52 @@ def reinvite_nosdp(dial: Dial, seed: int, lines: Lines) -> dict[str, Any]:
     return _carried(dial, seed, lines, midway=lambda s, m: s.reinvite(offer=False))
 
 
+def seq_wrap(dial: Dial, seed: int, lines: Lines) -> dict[str, Any]:
+    """The caller's RTP seq wraps before the question, as every call's does within 22 minutes."""
+    return _carried(_near_wrap(dial), seed, lines, midway=_wrap)
+
+
+def _near_wrap(dial: Dial) -> Dial:
+    return lambda **o: dial(**o | {"seq0": WRAP_SEQ})
+
+
+def _wrap(s: Session, m: Script) -> None:
+    """Wait until half a second past the wrap of a call dialled `_near_wrap`."""
+    assert s.media is not None
+    after = s.media[0].start_ns + (65536 - WRAP_SEQ + 25) * rtp.PTIME_NS
+    s.wait(lambda: s.remote_bye or CLOCK.now() >= after, 10)
+
+
+def _change(s: Session, m: Script, rekey: bool = False) -> None:
+    """Offer the other G.711 law alone and, on the 2xx, speak and listen in it."""
+    law = g711.PCMU if s.pt == g711.PCMA else g711.PCMA
+    resp = s.reinvite(pt=law, rekey=rekey)
+    if resp is not None and resp.status < 300:
+        m.recodec(law)
+
+
 def codec_change(dial: Dial, seed: int, lines: Lines) -> dict[str, Any]:
     """Before the question a re-INVITE offers the other G.711 law alone; on its 2xx the caller
     speaks and listens in it (a leg moved to another gateway, a transfer to another trunk)."""
+    return _carried(dial, seed, lines, midway=_change)
 
-    def change(s: Session, m: Script) -> None:
-        law = g711.PCMU if s.pt == g711.PCMA else g711.PCMA
-        resp = s.reinvite(pt=law)
-        if resp is not None and resp.status < 300:
-            m.recodec(law)
 
-    return _carried(dial, seed, lines, midway=change)
+def codec_change_key(dial: Dial, seed: int, lines: Lines) -> dict[str, Any]:
+    """As `codec_change`, the re-INVITE offering a new SRTP key too, which the caller sends with
+    from the 2xx on."""
+    return _carried(dial, seed, lines, midway=lambda s, m: _change(s, m, rekey=True))
+
+
+def codec_change_wrap(dial: Dial, seed: int, lines: Lines) -> dict[str, Any]:
+    """As `codec_change` over SRTP, once the caller's RTP seq has wrapped: its key and SSRC stay,
+    so its rollover counter, which no packet carries, is 1."""
+
+    def midway(s: Session, m: Script) -> None:
+        _wrap(s, m)
+        if not s.remote_bye:
+            _change(s, m)
+
+    return _carried(_near_wrap(dial), seed, lines, midway=midway)
 
 
 @dataclass
@@ -629,6 +668,8 @@ class Wire:
     down: analyze.Timed  # RTP the caller received
     profile: str = "clean"  # netem profile, for the error bars
     unopened: int = 0  # SRTP packets no key in the SDP authenticated
+    # SRTP: when each of the agent's packets came and the master key that opened it, if one did
+    keys: list[tuple[int, bytes | None]] = field(default_factory=list)
     untransferable: str = ""  # on the mock: the tools the target offered, none callable to transfer
 
     def onset(self, t: int) -> Bar:
@@ -714,7 +755,8 @@ def load(run: Path, profile: str = "clean") -> Wire:
     rings = srtp.keyrings([(sent, m.body) for _, sent, m in msgs])
     cap = analyze.split(grams, (me, port), rings)
     unopened = sum(r.failed for r in rings) if rings else 0
-    return Wire(log, agent, msgs, cap.up, cap.down, profile, unopened, _untransferable(run))
+    lacks = _untransferable(run)
+    return Wire(log, agent, msgs, cap.up, cap.down, profile, unopened, cap.keys, lacks)
 
 
 def _untransferable(run: Path) -> str:
@@ -1352,6 +1394,56 @@ def check_ssrc_change(w: Wire) -> Result:
     return _replies(w, r)
 
 
+def _wrapped(w: Wire, before: int | None, what: str) -> Check:
+    """The caller's seq wrapped before `before`, when it did `what`; else nothing was tested."""
+    wrap = next((t for t, p in w.up if p.seq < 0x8000), None)
+    ok = wrap is not None and before is not None and wrap < before
+    return Check(f"caller's RTP seq wrapped before {what}", ok or None)
+
+
+def check_seq_wrap(w: Wire) -> Result:
+    """As `check_carried`, the caller's RTP seq having wrapped first."""
+    r = Result()
+    said = w.said()
+    r.checks.append(_wrapped(w, said and said[0], "the question"))
+    return _replies(w, r)
+
+
+def _reoffer(w: Wire) -> tuple[int, sip.Message] | None:
+    """The caller's first re-INVITE."""
+    invites: dict[str, tuple[int, sip.Message]] = {}
+    for t, out, m in w.msgs:
+        if out and m.method == "INVITE":
+            invites.setdefault(m.branch, (t, m))
+    return next(iter([*invites.values()][1:]), None)
+
+
+def check_codec_change_key(w: Wire) -> Result:
+    """As `check_codec_change`, the re-INVITE offering another SRTP key than the INVITE."""
+    r = check_codec_change(w)
+    first, change = w.find(lambda m: m.method == "INVITE", sent=True), _reoffer(w)
+    offers = [set(_masters(x[1])) for x in (first, change) if x]
+    fresh = len(offers) == 2 and bool(offers[1]) and not offers[0] & offers[1]
+    r.checks.insert(0, Check("re-INVITE offers a new key", fresh or None))
+    return r
+
+
+def check_codec_change_wrap(w: Wire) -> Result:
+    """As `check_codec_change`, the caller's RTP seq having wrapped first."""
+    r, change = check_codec_change(w), _reoffer(w)
+    r.checks.insert(0, _wrapped(w, change and change[0], "the re-INVITE"))
+    return r
+
+
+def _masters(m: sip.Message) -> list[bytes]:
+    """The SRTP master keys in a message's SDP that `srtp` can use."""
+    out = []
+    for value in sip.parse_sdp(m.body).crypto:
+        with contextlib.suppress(ValueError):
+            out.append(srtp.parse(value)[2])
+    return out
+
+
 def check_reinvite(w: Wire) -> Result:
     """A refresh re-INVITE with unchanged SDP: 2xx sendrecv, agent media undisturbed (as for
     `timer`); then the agent still replies to a question within 10 s."""
@@ -1380,19 +1472,16 @@ def check_codec_change(w: Wire) -> Result:
     """A re-INVITE offering the other G.711 law alone: 2xx with that law (RFC 3264 6.1), agent
     RTP in it from then on, and the agent replies to a question asked in it within 10 s. A 488
     instead leaves the session as it was (RFC 3261 14.2): unsupported, if the agent's RTP stays
-    in the call's law and it replies to the question asked in that."""
+    in the call's law and it replies to the question asked in that. Over SRTP the agent's packets
+    after a 2xx authenticate with the key in it, their rollover counter going on from before."""
     r = Result()
-    invites: dict[str, tuple[int, sip.Message]] = {}
-    for t, out, m in w.msgs:
-        if out and m.method == "INVITE":
-            invites.setdefault(m.branch, (t, m))
-    change = list(invites.values())[1:2]
-    if not change:
+    change = _reoffer(w)
+    if change is None:
         r.checks.append(Check("codec change sent", None, "the call ended first"))
         return r
-    law = sip.parse_sdp(change[0][1].body).pts[0]
+    law = sip.parse_sdp(change[1].body).pts[0]
     name = g711.NAMES[law]
-    resp = w.find(_final_to(change[0][1]), sent=False)
+    resp = w.find(_final_to(change[1]), sent=False)
     ok = resp is not None and resp[1].status < 300
     declined = resp is not None and resp[1].status == 488
     first = resp[1].first if resp else ""
@@ -1407,6 +1496,12 @@ def check_codec_change(w: Wire) -> Result:
     after = {p.pt for u, p in w.down if u > resp[0] + MEDIA_GRACE_MS * 1e6}
     detail = "payload types " + (" ".join(map(str, sorted(after))) or "none")
     r.checks.append(Check(f"agent RTP is {name} after it", after == {law}, detail))
+    if ok and w.log.get("srtp"):
+        given = _masters(resp[1])
+        opened = [k in given for t, k in w.keys if t > resp[0] + MEDIA_GRACE_MS * 1e6]
+        detail = f"{sum(opened)} of {len(opened)} packets do"
+        good = bool(opened) and all(opened)
+        r.checks.append(Check("agent SRTP opens with the answer's key", good, detail))
     return _replies(w, r)
 
 
@@ -1440,6 +1535,7 @@ class Case:
     # "carrier": only through the carrier (it applies what the case tests); "direct": never
     # through it (it would hide what the case tests); else either way
     route: str = ""
+    srtp: bool = False  # only with SRTP, whose keys and counters it tests
 
     def behaviours(self) -> dict[str, Behaviour]:
         return {"good": self.good} | self.bad
@@ -1597,6 +1693,34 @@ CASES = {
         },
         route="direct",  # rtpengine transcodes a stale answer to the offered law
     ),
+    "codec-change-key": Case(
+        codec_change_key,
+        check_codec_change_key,
+        Behaviour(greet_s=0.5, reply_s=1.0, own_key="new"),
+        {
+            "old-key": Behaviour(greet_s=0.5, reply_s=1.0, rekey=False),
+            "stale-own-key": Behaviour(greet_s=0.5, reply_s=1.0, own_key="stale"),
+        },
+        route="direct",
+        srtp=True,
+    ),
+    "codec-change-wrap": Case(
+        codec_change_wrap,
+        check_codec_change_wrap,
+        Behaviour(greet_s=0.5, reply_s=1.0, seq0=WRAP_SEQ),
+        {
+            "forgets-roc": Behaviour(greet_s=0.5, reply_s=1.0, seq0=WRAP_SEQ, roc="hear"),
+            "restarts-roc": Behaviour(greet_s=0.5, reply_s=1.0, seq0=WRAP_SEQ, roc="send"),
+        },
+        route="direct",
+        srtp=True,
+    ),
+    "seq-wrap": Case(
+        seq_wrap,
+        check_seq_wrap,
+        Behaviour(greet_s=0.5, reply_s=1.0),
+        {"rising-only": Behaviour(greet_s=0.5, reply_s=1.0, any_seq=False)},
+    ),
     "refer-lost": Case(
         refer_lost,
         check_refer_lost,
@@ -1627,11 +1751,14 @@ CASES = {
 NOT_STREAM = ("large-invite", "refer-lost", "bye-lost", "invite-retransmit")
 
 
-def names(carrier: bool, stream: bool = False) -> list[str]:
-    """The cases to run by default with or without the carrier, and over TCP or TLS or not."""
+def names(carrier: bool, stream: bool = False, srtp: bool = False) -> list[str]:
+    """The cases to run by default with or without the carrier, over TCP or TLS or not, and with
+    SRTP or not."""
     skip = "direct" if carrier else "carrier"
     return [
-        n for n, case in CASES.items() if case.route != skip and not (stream and n in NOT_STREAM)
+        n
+        for n, case in CASES.items()
+        if case.route != skip and not (stream and n in NOT_STREAM) and (srtp or not case.srtp)
     ]
 
 
