@@ -22,6 +22,7 @@ say what a target did to the caller's audio (`uplink`) as to the engine's (`down
 import asyncio
 import base64
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -857,7 +858,11 @@ def downlink(out: Path) -> str:
         if st is None:
             continue
         times = [t for t in st.times if t is not None]
-        ok = [t is not None for t in st.times for _ in range(160)]
+        ok = [
+            t is not None
+            for t, (a, b) in zip(st.times, itertools.pairwise(st.starts), strict=True)
+            for _ in range(a, b)
+        ]
         for a in answers:
             if not times[0] <= a["first_audio_ns"] <= times[-1]:
                 continue
@@ -867,7 +872,8 @@ def downlink(out: Path) -> str:
             key = a["clip"], formats.get(a["session"])
             if key not in refs:
                 refs[key] = sent(lines.clips[key[0]], key[1])
-            if (h := heard(refs[key], st.pcm[k * 160 :], ok[k * 160 :])) is not None:
+            at = st.starts[k]
+            if (h := heard(refs[key], st.pcm[at:], ok[at:])) is not None:
                 by.setdefault(path.parts[-4], []).append(h)
     if not by:
         return ""

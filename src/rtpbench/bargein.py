@@ -22,7 +22,6 @@ from pathlib import Path
 from typing import Any
 
 from rtpbench import analyze, detect, speechcal
-from rtpbench.rtp import FRAME
 
 KINDS = ("interrupt", "backchannel", "cough")
 GAP_NS = 1_000_000_000  # silence that ends the agent's speech
@@ -63,7 +62,7 @@ def _segments(st: analyze.Stream, found: list[speechcal.Span], packet: bool) -> 
     segs: list[list[int]] = []
     for a, b in found:
         if packet:
-            on, end = st.times[a // FRAME], st.times[(b - 1) // FRAME]
+            on, end = st.times[st.slot(a)], st.times[st.slot(b - 1)]
         else:
             on, end = st.time(a, True), st.time(b - 1, False)
         if on is None or end is None:
