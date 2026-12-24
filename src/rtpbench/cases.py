@@ -67,7 +67,6 @@ DECLINE_INFO = (405, 415, 469, 501)
 MEDIA_GAP_MS = 100  # agent RTP paused this long around a refresh: media was disturbed
 LARGE = 1300  # bytes: a request larger than this MUST go over TCP (RFC 3261 18.1.1)
 PADDING = 820  # bytes of header that take an INVITE (~560) past LARGE, under one 1500 MTU
-PTIME_MS = rtp.FRAME / 8
 DTMF_MAX_MS = 5000  # an agent that heard the digit says something within this
 RETAKE_MAX_MS = 5000  # likewise an agent taking the call back after a failed transfer
 REPLY_MAX_MS = 10000  # an agent that heard the question replies by then (AIVC CE slowest: 8.2 s)
@@ -1275,9 +1274,10 @@ def _refreshed(w: Wire, r: Result, sent: tuple[int, sip.Message]) -> int | None:
         _silent_refresh(w, r, t, resp[0], end)
         return resp[0]
     ssrcs = len({p.ssrc for _, p in near})
+    ptime_ms = statistics.mode(len(p.payload) for _, p in near) / 8 if near else 0
     skipped = max(
         (
-            analyze.signed(b.ts - a.ts, 32) / 8 - analyze.signed(b.seq - a.seq, 16) * PTIME_MS
+            analyze.signed(b.ts - a.ts, 32) / 8 - analyze.signed(b.seq - a.seq, 16) * ptime_ms
             for a, b in itertools.pairwise(p for _, p in near)
         ),
         default=0.0,

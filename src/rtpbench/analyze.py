@@ -135,32 +135,37 @@ def by_seq(packets: Timed) -> Timed:
 
 @dataclass
 class Stream:
-    """Decoded audio as a method reads it, 160 samples per packet slot."""
+    """Decoded audio as a method reads it, one slot per packet."""
 
     seq: int  # RTP seq of slot 0
     pcm: list[int]
     times: list[int | None]  # time of each slot's sample 0; None for a lost packet
+    starts: list[int]  # each slot's sample 0 in `pcm`, and the end of the last
 
     def index(self, seq0: int, k: int) -> int:
-        """Slot sample of sample k of a sender whose first packet had seq `seq0`."""
+        """Slot sample of sample k of a sender of 20 ms packets whose first had seq `seq0`."""
         return k + rtp.FRAME * (((seq0 - self.seq + 0x8000) & 0xFFFF) - 0x8000)
 
     def time(self, i: int, later: bool) -> int | None:
         """Time of sample i. In a lost packet: the next arrived sample if `later`, else the
         previous one (what a listener hears first / last)."""
-        k, off = divmod(i, rtp.FRAME)
+        k = self.slot(i)
         if 0 <= k < len(self.times) and (t := self.times[k]) is not None:
-            return t + off * S
+            return t + (i - self.starts[k]) * S
         step = 1 if later else -1
         while 0 <= (k := k + step) < len(self.times):
             if (t := self.times[k]) is not None:
-                return t + (0 if later else rtp.FRAME - 1) * S
+                return t + (0 if later else self.starts[k + 1] - self.starts[k] - 1) * S
         return None
+
+    def slot(self, i: int) -> int:
+        """The slot sample i is in; -1 or len(times) for one before or after them all."""
+        return bisect.bisect_right(self.starts, i) - 1
 
     def detect(self, find: Callable[[list[int]], list[tuple[int, int]]]) -> list[tuple[int, int]]:
         """[start, end) samples of the speech `find` (a detector) hears here, each pause of the
         sender's heard as a second of silence: PAUSE_NS or more on this stream's clock between
-        packets next by sequence (lost ones between at 20 ms each). Joined by sequence alone,
+        packets next by sequence (lost ones between at their length). Joined by sequence alone,
         speech after a pause runs on from the speech before it, and its onset may go unheard.
         Spans end at a pause. (Silence as long as the pause, which a clock that jumps can make
         hours, gave webrtcvad the same spans.)"""
@@ -168,8 +173,9 @@ class Stream:
         for k, t in enumerate(self.times):
             if t is None:
                 continue
-            if prev is not None and t - prev[1] >= PAUSE_NS + (k - prev[0] - 1) * rtp.PTIME_NS:
-                cuts.append(k * rtp.FRAME)
+            lost = 0 if prev is None else self.starts[k] - self.starts[prev[0] + 1]
+            if prev is not None and t - prev[1] >= PAUSE_NS + lost * S:
+                cuts.append(self.starts[k])
             prev = k, t
         ends = [*cuts[1:], len(self.pcm)]
         pcm: list[int] = []
@@ -188,20 +194,21 @@ class Stream:
 
 
 def stream(packets: Timed, pt: int, method: str = "wire") -> Stream:
-    """In sequence order (lost packets as silence) or, for concat, in arrival order."""
-    if any(len(p.payload) != rtp.FRAME for _, p in packets):
-        raise ValueError("only 20 ms G.711 packets are supported")
+    """In sequence order (lost packets as silence, of the length most packets have) or, for
+    concat, in arrival order."""
     t0, ts0 = packets[0][0], packets[0][1].ts
     if method == "concat":
         payloads = [p.payload for _, p in packets]
-        times: list[int | None] = [t0 + k * rtp.PTIME_NS for k in range(len(packets))]
+        before = itertools.accumulate(map(len, payloads[:-1]), initial=0)
+        times: list[int | None] = [t0 + n * S for n in before]
         seq = packets[0][1].seq
     else:
         seen: dict[int, tuple[int, rtp.Packet]] = {}
         for k, tp in zip(unwrap(packets), packets, strict=True):
             seen.setdefault(k, tp)
         lo, hi = min(seen), max(seen)
-        silence = bytes([g711.SILENCE[pt]]) * rtp.FRAME
+        usual = statistics.mode(len(p.payload) for _, p in packets)
+        silence = bytes([g711.SILENCE[pt]]) * usual
         slots = [seen.get(k) for k in range(lo, hi + 1)]
         payloads = [s[1].payload if s else silence for s in slots]
         times = [
@@ -209,7 +216,8 @@ def stream(packets: Timed, pt: int, method: str = "wire") -> Stream:
             for s in slots
         ]
         seq = (packets[0][1].seq + lo) & 0xFFFF
-    return Stream(seq, g711.decode(pt, b"".join(payloads)), times)
+    starts = list(itertools.accumulate(map(len, payloads), initial=0))
+    return Stream(seq, g711.decode(pt, b"".join(payloads)), times, starts)
 
 
 def view(packets: Timed, method: str) -> Iterable[tuple[int, bytes]]:
