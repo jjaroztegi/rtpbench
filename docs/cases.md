@@ -66,11 +66,24 @@ more: the caller's SSRC and key stay, and even a new key does not reset the coun
 a side that moves its media to another address or port starts at 0, with the new key it must then
 give (RFC 4568 7.1.4).
 
-Over SRTP the captured packets must also show that the case tested what it says. The answer to a
-codec change takes the tag and suite of a line of the offer (RFC 4568 5.1.3), or the case fails. A
-wrap counts once the caller's packets open at rollover counter 1, and a new key once its question
-opens with it; otherwise the case is inconclusive. In every case, a packet that none of its side's
-keys opens is a failure if it is the agent's, and leaves the case inconclusive if the caller's.
+SRTP senders SHOULD start in the lower half of the sequence numbers (RFC 4568 6.4), so that lost
+first packets cannot hide a wrap. The caller does, except in `seq-wrap` and `codec-change-wrap`,
+which start near the wrap on purpose.
+
+In every case over SRTP, these fail the agent, by name:
+
+- an answer that takes no line of the offer (its tag and suite), or has more than one line
+  (RFC 4568 5.1.2, 7.1.2)
+- an answer whose key is one of the caller's (7.1.2)
+- a new media address or port without a new key, or whose rollover counter does not start at 0
+  (7.1.4)
+- a packet that the negotiated keys do not open
+
+The captured packets must also show that the case tested what it says, or it is inconclusive: a
+wrap counts once the caller's packets have opened at rollover counters 0 and 1, `codec-change-wrap`
+needs the caller's SSRC, suite and key to stay, and `codec-change-key` its question under the new
+key. A source whose first captured packet is already at rollover counter 1 is inconclusive too:
+what came before was lost, or it started there.
 
 An agent may send RTP only while it speaks (silence suppression, RFC 3551 4.1). When it sent
 nothing for a second before a hold or a refresh, its silence afterwards is not the request's

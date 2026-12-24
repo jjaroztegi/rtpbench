@@ -87,6 +87,6 @@ def test_a_new_key_keeps_the_rollover_counter() -> None:
     assert rekeyed.open(sent(new, 4)) is not None
     ring = srtp.Keyring()
     for key in (old, new):
-        ring.give(sip.parse_sdp(sip.sdp("x", 1, [0], crypto=[srtp.line(1, suite, key)])))
+        ring.take(sip.Sdp("x", 1), suite, key)
     assert all(ring.open(sent(old, i)) for i in range(4))
     assert ring.open(sent(new, 4)) is not None

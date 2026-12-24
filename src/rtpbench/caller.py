@@ -276,13 +276,16 @@ class Session:
         SipError if it gives none of ours."""
         lines = self._lines()
         suites = [s for _, s in lines]
-        found = (c for c in srtp.usable(sdp) if (c[:2] in lines if answer else c[1] in suites))
-        tag, suite, key = next(found, (0, "", b""))
-        if not suite:
+        if answer:
+            line = srtp.accepted(lines, sdp)
+        else:
+            line = next((c for c in srtp.usable(sdp) if c[1] in suites), None)
+        if line is None:
             given = ", ".join(map(srtp.keyless, sdp.crypto)) or f"no a=crypto, {sdp.proto}"
             ours = ", ".join(f"{n} {s}" for n, s in lines) if answer else ", ".join(suites)
             what = "takes no SRTP line of our offer," if answer else "has no SRTP suite of"
             raise sip.SipError(f"the agent's SDP {what} {ours} ({given})")
+        tag, suite, key = line
         self.suite = suite
         if self.tx is None or (answer and self.tx.master != self.keys[suite]):
             self.tx = srtp.Context(suite, self.keys[suite])

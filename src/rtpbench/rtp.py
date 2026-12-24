@@ -57,7 +57,8 @@ def parse(data: bytes) -> Packet | None:
 
 def first_seq(secure: bool) -> int:
     """A random first sequence number (RFC 3550 5.1); for SRTP (`secure`) in the lower half, so a
-    receiver that misses the first packets cannot miss a wrap with them (RFC 4568 6.4)."""
+    receiver that misses the first packets cannot miss a wrap with them (RFC 4568 6.4 SHOULD;
+    the cases that test a wrap start near it instead)."""
     return secrets.randbelow(1 << (15 if secure else 16))
 
 

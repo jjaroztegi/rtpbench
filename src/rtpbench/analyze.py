@@ -54,8 +54,9 @@ class Auth:
 
     t: int  # capture time
     head: rtp.Packet  # its header, authentic only if it opened
-    key: tuple[str, bytes] | None  # the suite and master key that opened it, if any did
-    index: int  # its rollover counter and seq; -1 if none did
+    key: tuple[str, bytes] | None = None  # the suite and master key that opened it, if any did
+    counter: int = -1  # which of its side's rollover counters its index is of (`srtp.Opened`)
+    index: int = -1  # its rollover counter and seq
 
 
 @dataclass
@@ -73,7 +74,7 @@ def load(path: Path, port: int | None = None) -> Capture:
     grams = pcap.read(path)
     msgs = sip.captured(grams, path.with_name("keys.log"))
     caller = next(src for _, src, data in msgs if data.startswith(b"INVITE "))
-    rings = srtp.keyrings([(src == caller, sip.parse(data).body) for _, src, data in msgs])
+    keys = srtp.Negotiation([(src == caller, sip.parse(data)) for _, src, data in msgs])
     if port is not None:
         me = (caller, port)
     else:
@@ -81,7 +82,7 @@ def load(path: Path, port: int | None = None) -> Capture:
         sdps = (sip.parse_sdp(sip.parse(d).body) for _, src, d in msgs if src != caller)
         sdp = next(s for s in sdps if s.port)
         me = (sdp.ip, sdp.port)
-    cap = split(grams, me, rings, port is not None)
+    cap = split(grams, me, keys, port is not None)
     up, down = ([x for x in s if x[1].pt in g711.NAMES] for s in (cap.up, cap.down))
     return Capture(up, down, cap.up_auth, cap.down_auth)
 
@@ -89,13 +90,13 @@ def load(path: Path, port: int | None = None) -> Capture:
 def split(
     grams: list[pcap.Datagram],
     me: tuple[str, int],
-    rings: tuple[srtp.Keyring, srtp.Keyring] | None,
+    keys: srtp.Negotiation,
     caller: bool = True,
 ) -> Capture:
     """The RTP the capturing side sent from its own address `me` (IP, RTP port) and received
     there, as up and down; it is the caller, or the agent if not `caller`. Both ends may use one
-    port number, so the address, not the port, says which way a packet went. SRTP opens with
-    `rings` (the caller's packets', the agent's)."""
+    port number, so the address, not the port, says which way a packet went. SRTP opens as
+    `keys` says."""
     cap = Capture([], [])
     for g in grams:
         sent = (g.src, g.sport) == me
@@ -103,17 +104,17 @@ def split(
             continue
         from_caller = sent == caller
         data = g.payload
-        if rings:
+        if keys.offered:
             head = rtp.header(data)
             if head is None or (head.marker and 64 <= head.pt <= 95):
                 continue  # not RTP, or RTCP on the RTP port (RFC 5761 4)
-            got = rings[not from_caller].open(data)
-            key, index = ((got[1].suite, got[1].master), got[2]) if got else (None, -1)
+            got = keys.sides[from_caller].open(data)
             auth = cap.up_auth if from_caller else cap.down_auth
-            auth.append(Auth(g.t_ns, head, key, index))
             if got is None:
+                auth.append(Auth(g.t_ns, head))
                 continue
-            data = got[0]
+            auth.append(Auth(g.t_ns, head, got.key, got.counter, got.index))
+            data = got.packet
         if (p := rtp.parse(data)) is not None:
             (cap.up if from_caller else cap.down).append((g.t_ns, p))
     return cap

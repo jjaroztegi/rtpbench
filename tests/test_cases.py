@@ -700,8 +700,7 @@ def test_srtp_after_a_codec_change_opens_with_the_answers_key() -> None:
             packet = rtp.pack(pt, (seq0 + k) & 0xFFFF, k * 160, 1, b"\xd5" * 160)
             data = srtp.Context(suite, master).protect(packet, seq0 + k - (0 if before else index))
             grams.append(pcap.Datagram(k * 20_000_000, "b", 1, "a", 4000, data))
-        rings = srtp.keyrings([(sent, m.body) for _, sent, m in msgs])
-        cap = analyze.split(grams, ("a", 4000), rings)
+        cap = analyze.split(grams, ("a", 4000), srtp.Negotiation([m[1:] for m in msgs]))
         log = {"pt": g711.PCMA, "ssrc": 0, "srtp": suite}
         r = cases.check_codec_change(
             Wire(log, None, msgs, cap.up, cap.down, down_auth=cap.down_auth)
@@ -747,7 +746,11 @@ def test_srtp_after_a_codec_change_on_a_new_source_of_60_ms_packets() -> None:
     old, new = (srtp.master()[suite] for _ in range(2))
     crypto = [srtp.line(1, suite, key) for key in (old, new)]
     offer = sip.sdp("10.0.0.1", 4000, [0], crypto=[srtp.line(1, suite, srtp.master()[suite])])
-    msgs = [(True, offer), *((False, sip.sdp("10.0.0.2", 4000, [0], crypto=[c])) for c in crypto)]
+    msgs = []
+    for n, c in enumerate(crypto):
+        invite = sip.Message("INVITE sip:agent@x SIP/2.0", [("CSeq", f"{n} INVITE")], offer)
+        answer = sip.sdp("10.0.0.2", 4000, [0], crypto=[c])
+        msgs += [(True, invite), (False, sip.response(invite, 200, "OK", "t", answer))]
     ms = 1_000_000
 
     def sent(t: int, key: bytes, ssrc: int, index: int, pt: int, size: int) -> pcap.Datagram:
@@ -760,9 +763,7 @@ def test_srtp_after_a_codec_change_on_a_new_source_of_60_ms_packets() -> None:
     sizes = [480] * 20 + [87]
     grams += [sent(1000 + 60 * k, new, 2, 40000 + k, g711.PCMA, n) for k, n in enumerate(sizes)]
     grams.insert(50, pcap.Datagram(1001 * ms, "b", 1, "a", 4000, late.payload))
-    rings = srtp.keyrings(msgs)
-    assert rings is not None
-    cap = analyze.split(grams, ("a", 4000), rings)
+    cap = analyze.split(grams, ("a", 4000), srtp.Negotiation(msgs))
     assert len(cap.down) == len(grams)
     assert [a.key and a.key[1] for a in cap.down_auth] == [old] * 49 + [new, old] + [new] * 20
     assert sorted(analyze.unwrap(cap.down)) == list(range(len(grams)))
