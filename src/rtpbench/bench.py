@@ -53,6 +53,8 @@ TARGETS = {
         },
     ),
 }
+# those that take SRTP from the caller themselves, not only on its leg to the carrier
+SRTP_TARGETS = {"livekit"}
 # the same variables pointing at the mock engine (mock/compose.yaml), which takes any key
 MOCK = {
     "aivc": {"OPENAI_URL": "ws://realtime:8000/v1/realtime?model=mock", "OPENAI_API_KEY": "mock"},
@@ -890,9 +892,9 @@ def target(
     `network`; the caller advertises `advertise` (HOST:PORT, the host publishing PORT and the
     next few to it), else with `network` its router's address there; over TLS (a sips: URI or
     proxy, or transport=tls) it trusts the certificates in `ca`, else the system's; with `srtp`
-    the caller offers SRTP with these suites. A compose target takes `tls` and `srtp` with
-    `carrier` only, which takes them on the caller's leg, and builds from the git checkout
-    `source` if given."""
+    the caller offers SRTP with these suites. A compose target takes `tls`, and unless in
+    SRTP_TARGETS `srtp`, with `carrier` only, which takes them on the caller's leg, and builds
+    from the git checkout `source` if given."""
     from rtpbench import cases as cs
     from rtpbench import realtime
     from rtpbench.caller import ADVERTISE_PORTS, parse_uri

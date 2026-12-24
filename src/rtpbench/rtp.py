@@ -1,5 +1,6 @@
 """RTP packets and a 20 ms media clock with kernel receive timestamps."""
 
+import secrets
 import socket
 import struct
 import threading
@@ -30,6 +31,15 @@ def pack(pt: int, seq: int, ts: int, ssrc: int, payload: bytes, marker: bool = F
     return _HEADER.pack(0x80, pt | (0x80 if marker else 0), seq, ts, ssrc) + payload
 
 
+def header(data: bytes) -> Packet | None:
+    """The fixed header alone, all of an SRTP packet that can be read before it is opened (its
+    padding length, say, is still encrypted); no payload."""
+    if len(data) < 12 or data[0] >> 6 != 2:
+        return None
+    _, b1, seq, ts, ssrc = _HEADER.unpack_from(data)
+    return Packet(b1 & 0x7F, seq, ts, ssrc, bool(b1 & 0x80), b"")
+
+
 def parse(data: bytes) -> Packet | None:
     if len(data) < 12 or data[0] >> 6 != 2:
         return None
@@ -43,6 +53,13 @@ def parse(data: bytes) -> Packet | None:
     if start > end:
         return None
     return Packet(b1 & 0x7F, seq, ts, ssrc, bool(b1 & 0x80), data[start:end])
+
+
+def first_seq(secure: bool) -> int:
+    """A random first sequence number (RFC 3550 5.1); for SRTP (`secure`) in the lower half, so a
+    receiver that misses the first packets cannot miss a wrap with them (RFC 4568 6.4 SHOULD;
+    the cases that test a wrap start near it instead)."""
+    return secrets.randbelow(1 << (15 if secure else 16))
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,15 +112,17 @@ class Sender(threading.Thread):
         while not self.stop.is_set():
             tick = self.start_ns + n * PTIME_NS
             out = self.source(n, tick)
-            # SRTP is protected before the tick, so encrypting does not delay the send; a switch
-            # set meanwhile (from another thread) has it packed again
-            early = None
+            # SRTP is protected before the tick, so encrypting does not delay the send; a switch,
+            # key or payload type set meanwhile (from another thread) has it packed again
+            early, made = None, (self.srtp, self.pt)
             if self.srtp and out is not None and self.new is None:
                 early = self._packet(out, n, sent, paused)
             self.clock.sleep_until(tick)
             if self.new is not None:
                 (self.ssrc, self.seq0, ts), self.new = self.new, None
                 self.ts0, sent, paused, self.switched = ts - n * FRAME, 0, True, n
+                early = None
+            if made != (self.srtp, self.pt):
                 early = None
             if out is not None:
                 data = early or self._packet(out, n, sent, paused)

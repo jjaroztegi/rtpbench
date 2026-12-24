@@ -49,11 +49,51 @@ names.
 | `reinvite` | after the greeting, a session refresh by re-INVITE with the same SDP: 2xx `sendrecv`, media undisturbed, a reply within 10 s |
 | `reinvite-nosdp` | a re-INVITE without SDP, as PBXs send to move or audit media (RFC 3261 14.1): the 2xx offers the call's codec, the caller answers in the ACK, media undisturbed, a reply within 10 s |
 | `hold-zero` | hold the RFC 2543 way, `c=0.0.0.0` and no direction attribute, then resume (RFC 3264 8.4): 2xx, no agent RTP while held, RTP back within 1 s as the same stream |
-| `codec-change` | a re-INVITE offers the other G.711 law alone and the caller switches on the 2xx: the answer has that law, the agent's RTP switches, a reply within 10 s |
+| `codec-change` | a re-INVITE offers the other G.711 law alone and the caller switches on the 2xx: the answer has that law, the agent's RTP switches, a reply within 10 s. Over SRTP its packets must also open with the key in that answer |
+| `codec-change-key` | as `codec-change`, the re-INVITE offering a new SRTP key too, which the caller sends with from the 2xx on. Only with `--srtp` |
+| `codec-change-wrap` | as `codec-change`, once the caller's RTP sequence number has wrapped (below). Only with `--srtp` |
+| `seq-wrap` | the caller's RTP sequence number wraps, as every call's does within 22 minutes; it starts at 65386, so it wraps 3 s in: a reply within 10 s |
 | `large-invite` | an INVITE over 1300 bytes goes over TCP (RFC 3261 18.1.1 MUST): answered 2xx over TCP and a reply within 10 s; a refused connection is retried over UDP, for the record. Not over TCP or TLS |
 | `refer-lost` | as `refer`, but the caller leaves the agent's first REFER unanswered, as if lost: a copy within 1 s (2*T1; over UDP timer E fires at T1, RFC 3261 17.1.2.2), then the transfer as in `refer`. Without a copy, the caller waits for the agent's timer F (32 s) and notes whether it spoke again. Not over TCP or TLS |
 | `bye-lost` | as `refer`, but the caller leaves the agent's BYE after the transfer unanswered: a copy within 1 s. Inconclusive if the agent never hangs up. Not over TCP or TLS |
 | `invite-retransmit` | the caller loses every response for T1 (500 ms), so it sends the INVITE again then, as timer A does: before a final response, the copy gets a provisional or final one within 1 s (RFC 3261 17.2.1); after a 2xx, the agent resends it until ACKed (13.3.1.4) and absorbs the copy or answers it with that 2xx (RFC 6026 7.1). Every final response is the same (status and To-tag). `INVITE to the 2xx` under T1 means the agent had already answered. Not over TCP or TLS |
+
+An SRTP packet is authenticated with a rollover counter, how often the sequence number has
+wrapped, that no packet carries: each side counts for itself. An agent that sets its SRTP session
+up afresh for a new codec starts the caller's counter at 0 again, and after a wrap hears nothing
+more: the caller's SSRC and key stay, and even a new key does not reset the counter (RFC 3711
+3.3.1). `codec-change-wrap` finds it; `seq-wrap` shows that the wrap alone is not what fails. Only
+a side that moves its media to another address or port starts at 0, with the new key it must then
+give (RFC 4568 7.1.4).
+
+SRTP senders SHOULD start in the lower half of the sequence numbers (RFC 4568 6.4), so that lost
+first packets cannot hide a wrap. The caller does, except in `seq-wrap` and `codec-change-wrap`,
+which start near the wrap on purpose.
+
+In every case over SRTP, these fail the agent, by name:
+
+- an answer that takes no line of the offer (its tag and suite), or has more than one line
+  (RFC 4568 5.1.2, 7.1.2)
+- an answer whose master key is one of the caller's (7.1.2); the salt is no part of it (6.1)
+- a new media address or port without a new master key, or whose rollover counter does not start
+  at 0 (7.1.4)
+- a packet that the negotiated keys do not open, or under a key not in force when it was sent
+
+A key is in force from the 2xx that agrees on it, or the ACK when the 2xx made the offer, until the
+next. The one before may still be used for 500 ms, but not once the stream has gone on to the new
+one. An answer in a 1xx holds only until the final response, and a refused offer changes nothing
+(RFC 3261 14.1).
+
+The captured packets must also show that the case tested what it says, or it is inconclusive: a
+wrap counts once the caller's packets have opened at rollover counters 0 and 1, `codec-change-wrap`
+needs the caller's SSRC, suite and key to stay, and `codec-change-key` its question under the new
+key. A source whose first captured packet is already at rollover counter 1 is inconclusive too:
+what came before was lost, or it started there. So is a packet under the old key or codec, plain
+RTP too, that came late by less than a second with no later one before it: lost packets may hide
+that it was overtaken.
+
+Not judged: the MUSTs for an answer in a 1xx, RTCP (SRTCP is left out, not authenticated), an
+INVITE that forks (its first 2xx counts), and a second codec change in one call.
 
 An agent may send RTP only while it speaks (silence suppression, RFC 3551 4.1). When it sent
 nothing for a second before a hold or a refresh, its silence afterwards is not the request's
@@ -81,8 +121,8 @@ front of the reference agent, a bundled target or an agent of your own
 
 Some cases run without the carrier only, because its media relay (rtpengine) would answer for
 the agent:
-- `codec-pcmu`, `codec-pcma` and `codec-change`: when the agent answers with a law the caller did
-  not offer, rtpengine gives the caller the offered law and transcodes.
+- `codec-pcmu`, `codec-pcma` and the `codec-change` cases: when the agent answers with a law the
+  caller did not offer, rtpengine gives the caller the offered law and transcodes.
 - `hold-zero`: rtpengine passes a `c=0.0.0.0` offer on with `a=sendonly` added, which `hold`
   already covers.
 - `large-invite`: the carrier, not the caller, picks the transport to the agent.

@@ -15,7 +15,7 @@ from typing import Any
 
 from rtpbench import bargein, g711, sip, speech, srtp, tls
 from rtpbench.clock import CLOCK
-from rtpbench.rtp import FRAME, PTIME_NS, SAMPLE_NS, Frame, Packet, Receiver, Sender
+from rtpbench.rtp import FRAME, PTIME_NS, SAMPLE_NS, Frame, Packet, Receiver, Sender, first_seq
 from rtpbench.voice import GATE, RATE, voice
 
 LEAD_SECONDS = 1.0
@@ -141,6 +141,7 @@ class Session:
         dtmf: bool = False,
         proxy: str | None = None,
         tcp: bool = False,
+        seq0: int | None = None,
     ) -> None:
         host, port = parse_uri(proxy or uri)  # an outbound proxy takes it whatever its URI
         # hosts as the router resolved them (RTPBENCH_RESOLVE, HOST=IP,...): a name on the
@@ -190,9 +191,11 @@ class Session:
         # methods whose next request from the far end goes unanswered, as if lost; those it lost
         self.lose: set[str] = set()
         self.lost: list[sip.Message] = []
+        self.answered: dict[str, bytes] = {}  # by branch: our SDP in the ACK, or 200, to an INVITE
         self.remote_bye = False
         self.addr, self.pt = ("", 0), 0
-        self.seq0, self.ssrc = secrets.randbelow(1 << 16), secrets.randbelow(1 << 32)
+        self.seq0 = first_seq(bool(self.offered)) if seq0 is None else seq0
+        self.ssrc = secrets.randbelow(1 << 32)
         self.media: tuple[Sender, Receiver] | None = None
         try:
             self.dialog.send(self.invite)
@@ -232,9 +235,22 @@ class Session:
             return
         if not initial:
             req = self.invites.get(msg.branch)
-            if req is not None and req.body and self.offered:  # the answer to our re-offer
-                self._srtp(sip.parse_sdp(msg.body))
-            self.dialog.ack(msg, self._answer(msg) if req is not None and not req.body else b"")
+            if any(r.branch == msg.branch and r.status >= 200 for r in self.responses[:-1]):
+                # a copy, maybe from before a later change: ACK it as before, and that is all
+                self.dialog.ack(
+                    msg, self.answered.get(msg.branch, b"") if req and not req.body else b""
+                )
+                return
+            if req is not None and not req.body:
+                self.answered[msg.branch] = self._answer(msg)
+                self.dialog.ack(msg, self.answered[msg.branch])
+                return
+            self.dialog.ack(msg)
+            if req is not None:  # the answer to our re-offer
+                answer = sip.parse_sdp(msg.body)
+                if self.offered:
+                    self._srtp(answer, answer=True)
+                self._follow(answer)
             return
         self.dialog.confirm(msg)  # every 2xx, retransmissions included
         if self.final is None:
@@ -245,7 +261,7 @@ class Session:
             self.dtmf = answer.dtmf
             if self.offered:
                 try:
-                    self._srtp(answer)
+                    self._srtp(answer, answer=True)
                 except sip.SipError as e:  # answer() ends it
                     self.srtp_error = str(e)
 
@@ -255,35 +271,50 @@ class Session:
         if not self.offered:
             return None
         if offer is None:
-            suites = [self.suite] if self.suite else self.offered
-            return [srtp.line(i + 1, s, self.keys[s]) for i, s in enumerate(suites)]
+            return [srtp.line(tag, s, self.keys[s]) for tag, s in self._lines()]
         tag = self._srtp(offer)
         assert self.suite is not None
         return [srtp.line(tag, self.suite, self.keys[self.suite])]
 
-    def _srtp(self, sdp: sip.Sdp) -> int:
+    def _lines(self) -> list[tuple[int, str]]:
+        """Tag and suite of each a=crypto line we offer."""
+        return list(enumerate([self.suite] if self.suite else self.offered, 1))
+
+    def _srtp(self, sdp: sip.Sdp, answer: bool = False) -> int:
         """Take the agent's key from its SDP for the suite in use (or the first we offered that
-        it gives): we hear with it from now on. Its tag; SipError if it gives none of ours."""
-        usable = []
-        for value in sdp.crypto:
-            try:
-                usable.append(srtp.parse(value))
-            except ValueError:
-                continue
-        wanted = [self.suite] if self.suite else self.offered
-        tag, suite, key = next((c for c in usable if c[1] in wanted), (0, "", b""))
-        if not suite:
-            given = ", ".join(sdp.crypto) or f"no a=crypto, {sdp.proto}"
-            raise sip.SipError(
-                f"the agent's SDP has no SRTP suite of {', '.join(wanted)} ({given})"
-            )
-        if self.tx is None:
-            self.suite, self.tx = suite, srtp.Context(suite, self.keys[suite])
+        it gives): we hear with it from now on. An `answer` has the tag and suite of a line we
+        offered (RFC 4568 5.1.3), whose key of ours we send with from now on. The line's tag;
+        SipError if it gives none of ours."""
+        lines = self._lines()
+        suites = [s for _, s in lines]
+        if answer:
+            line = srtp.accepted(lines, sdp)
+        else:
+            line = next((c for c in srtp.usable(sdp) if c[1] in suites), None)
+        if line is None:
+            given = ", ".join(map(srtp.named, sdp.crypto)) or f"no a=crypto, {sdp.proto}"
+            ours = ", ".join(f"{n} {s}" for n, s in lines) if answer else ", ".join(suites)
+            what = "takes no SRTP line of our offer," if answer else "has no SRTP suite of"
+            raise sip.SipError(f"the agent's SDP {what} {ours} ({given})")
+        tag, suite, key = line
+        self.suite = suite
+        if self.tx is None or (answer and self.tx.master != self.keys[suite]):
+            self.tx = srtp.Context(suite, self.keys[suite])
+            if self.media:
+                self.media[0].srtp = self.tx
         if self.rx is None or self.rx.master != key:
-            self.rx = srtp.Context(suite, key, self.rx.state if self.rx else None)
+            kept = self.rx.state if self.rx and not srtp.moved(sdp, self.addr) else None
+            self.rx = srtp.Context(suite, key, kept)
             if self.media:
                 self.media[1].srtp = self.rx
         return tag
+
+    def _follow(self, sdp: sip.Sdp) -> None:
+        """Send to the media address in the agent's latest SDP, whose key is taken already."""
+        if srtp.moved(sdp, self.addr):
+            self.addr = (sdp.ip, sdp.port)
+            if self.media:
+                self.media[0].addr = self.addr
 
     def _authorize(
         self,
@@ -336,12 +367,10 @@ class Session:
             return b""  # no offer in it: the agent got it wrong; the ACK has nothing to answer
         if self.pt not in offer.pts:
             self.pt = next((p for p in offer.pts if p in g711.NAMES), self.pt)
-        self.addr = (offer.ip, offer.port)
-        if self.media:
-            self.media[0].addr = self.addr
         port = self.rtp.getsockname()[1]
         direction = sip.ANSWER[offer.direction]
         crypto = self._crypto(offer)
+        self._follow(offer)
         return sip.sdp(self.dialog.local_ip, port, [self.pt], direction, self.origin, crypto=crypto)
 
     def _incoming(self, req: sip.Message) -> None:
@@ -351,17 +380,28 @@ class Session:
             return
         self.requests.append(req)
         if req.method == "ACK":
-            if self.offered and req.body:  # the answer to our offer in a 2xx: its key
-                self._srtp(sip.parse_sdp(req.body))
+            copy = any(
+                r.method == "ACK" and r.get("cseq") == req.get("cseq") for r in self.requests[:-1]
+            )
+            if req.body and not copy:  # the answer to our offer in a 2xx
+                answer = sip.parse_sdp(req.body)
+                if self.offered:
+                    self._srtp(answer, answer=True)
+                self._follow(answer)
             return
         if req.method == "INVITE":  # a refresh, or a change we take as it comes
+            if req.branch in self.answered:  # a copy
+                self.dialog.reply(req, 200, "OK", self.answered[req.branch])
+                return
             port = self.rtp.getsockname()[1]
             try:
                 crypto = self._crypto(sip.parse_sdp(req.body) if req.body else None)
             except sip.SipError:  # SRTP without the suite in use: the session stays as it is
                 self.dialog.reply(req, 488, "Not Acceptable Here")
                 return
+            self._follow(sip.parse_sdp(req.body))
             sdp = sip.sdp(self.dialog.local_ip, port, [self.pt], origin=self.origin, crypto=crypto)
+            self.answered[req.branch] = sdp
             self.dialog.reply(req, 200, "OK", sdp)
             return
         self.dialog.reply(req, *((202, "Accepted") if req.method == "REFER" else ()))
@@ -434,15 +474,21 @@ class Session:
         conn: str | None = None,
         offer: bool = True,
         pt: int | None = None,
+        rekey: bool = False,
     ) -> sip.Message | None:
         """Offer the call's codec again, `direction` (sendonly, inactive: hold; sendrecv
         unchanged: a refresh, same SDP version; "": no attribute); `conn` 0.0.0.0 holds the RFC
         2543 way; `pt` offers that codec alone instead (a codec change: the media switches to it
-        on a 2xx); `offer` False sends no SDP (the 2xx offers, the ACK answers). The response."""
+        on a 2xx); `rekey` offers a new SRTP key of ours (likewise: we send with it from the 2xx
+        on, our rollover counter going on, RFC 3711 3.3.1); `offer` False sends no SDP (the 2xx
+        offers, the ACK answers). The response."""
         hold = direction not in ("sendrecv", "") or conn == "0.0.0.0"
-        if hold or self.held or pt is not None:
+        if hold or self.held or pt is not None or rekey:
             self.origin = (self.origin[0], self.origin[1] + 1)
         self.held = hold
+        kept = self.keys
+        if rekey:
+            self.keys = srtp.master()
         port = self.rtp.getsockname()[1]
         codec = self.pt if pt is None else pt
         sdp = sip.sdp(
@@ -455,7 +501,10 @@ class Session:
             crypto=self._crypto(),
         )
         resp = self.request("INVITE", sdp if offer else b"", headers)
-        if pt is not None and resp is not None and resp.status < 300:
+        taken = resp is not None and resp.status < 300
+        if rekey and not taken:
+            self.keys = kept
+        if pt is not None and taken:
             self.pt = pt
             if self.media:
                 self.media[0].pt = pt
@@ -475,7 +524,7 @@ class Session:
         media (random SSRC, seq and timestamp origin, marker); `meta` describes the new one."""
         assert self.media is not None
         sender = self.media[0]
-        ssrc, seq = secrets.randbelow(1 << 32), secrets.randbelow(1 << 16)
+        ssrc, seq = secrets.randbelow(1 << 32), first_seq(bool(self.offered))
         sender.switch(ssrc, seq, secrets.randbelow(1 << 32))
         self.wait(lambda: sender.switched is not None, 1.0)
         assert sender.switched is not None

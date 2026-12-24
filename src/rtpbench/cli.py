@@ -9,7 +9,15 @@ from datetime import datetime
 from pathlib import Path
 
 from rtpbench import ROOT, analyze, cases, pcap
-from rtpbench.bench import PROFILES, TARGETS, checkout, docker, is_uri, network_problem
+from rtpbench.bench import (
+    PROFILES,
+    SRTP_TARGETS,
+    TARGETS,
+    checkout,
+    docker,
+    is_uri,
+    network_problem,
+)
 from rtpbench.caller import GAP_SECONDS, LEAD_SECONDS
 from rtpbench.srtp import SUITES
 
@@ -58,8 +66,11 @@ def _target_args(args: argparse.Namespace) -> str | None:
             return f"NAME|URI: {args.name!r} is neither {', '.join(TARGETS)} nor a sip: URI"
         if given := [k for k, v in uri_only.items() if v]:
             return f"{', '.join(given)}: with a URI only"
-        if (args.tls or args.srtp) and not args.carrier:
-            return "--tls, --srtp: with a URI, or through the carrier (--carrier)"
+        if args.tls and not args.carrier:
+            return "--tls: with a URI, or through the carrier (--carrier)"
+        if args.srtp and not args.carrier and args.name not in SRTP_TARGETS:
+            direct = ", ".join(sorted(SRTP_TARGETS))
+            return f"--srtp: with a URI or {direct}, or through the carrier (--carrier)"
         if args.lines and args.mock:
             return "--lines: not with --mock, which recognises only the bundled lines"
         if args.source:
@@ -99,7 +110,9 @@ def _target_args(args: argparse.Namespace) -> str | None:
     return None
 
 
-def _only(only: str, carrier: bool, stream: bool, calls: tuple[str, ...] = ()) -> str | None:
+def _only(
+    only: str, carrier: bool, stream: bool, srtp: bool, calls: tuple[str, ...] = ()
+) -> str | None:
     """What is wrong with `--only`, if anything: a name that is neither a case nor in `calls`,
     or a case that cannot run this way, which would otherwise pass without testing anything."""
     names = only.split(",")
@@ -115,6 +128,8 @@ def _only(only: str, carrier: bool, stream: bool, calls: tuple[str, ...] = ()) -
             return f"{n}: not with --carrier, which would answer for the agent"
         if stream and n in cases.NOT_STREAM:
             return f"{n}: not over TCP or TLS"
+        if n in cases.CASES and cases.CASES[n].srtp and not srtp:
+            return f"{n}: only with --srtp, whose keys and counters it tests"
     return None
 
 
@@ -280,7 +295,7 @@ examples:
         nargs="?",
         const=",".join(SUITES),
         metavar="SUITE,...",
-        help="URI, or with --carrier: " + SRTP_HELP,
+        help="URI, livekit, or with --carrier: " + SRTP_HELP,
     )
     p.add_argument(
         "--tls",
@@ -466,9 +481,13 @@ example:
         from rtpbench.bench import cases as run_cases
 
         out = args.out or Path("results") / datetime.now().strftime("%Y%m%d-%H%M%S")
-        if args.only and (problem := _only(args.only, args.carrier, args.tls)):
+        if args.only and (problem := _only(args.only, args.carrier, args.tls, bool(args.srtp))):
             parser.error(problem)
-        names = args.only.split(",") if args.only else cases.names(args.carrier, args.tls)
+        names = (
+            args.only.split(",")
+            if args.only
+            else cases.names(args.carrier, args.tls, bool(args.srtp))
+        )
         docker()
         with progress:
             summary, proven = run_cases(
@@ -495,9 +514,11 @@ example:
         from rtpbench.sip import transport
 
         stream = transport(args.name) != "UDP" if is_uri(args.name) else args.tls
-        if args.only and (problem := _only(args.only, args.carrier, stream, CALLS)):
+        srtp = bool(args.srtp)
+        if args.only and (problem := _only(args.only, args.carrier, stream, srtp, CALLS)):
             parser.error(problem)
-        names = args.only.split(",") if args.only else [*cases.names(args.carrier, stream), *CALLS]
+        default = [*cases.names(args.carrier, stream, srtp), *CALLS]
+        names = args.only.split(",") if args.only else default
         if args.lines and (problems := check_lines(args.lines, names)):
             parser.error(f"--lines {args.lines}:\n  " + "\n  ".join(problems))
         profiles = args.profiles.split(",")
