@@ -727,12 +727,11 @@ class Conversation(Media):
             self._prompt(n, tick)
         elif self.state == "reply" and self.onset is not None:
             self.state, self.wait_until = "barge", self.onset + round(step["at_s"] * 1e9)
+            self.turns[-1]["at_s"] = step["at_s"]  # answered, if the call ends before we cut in
         elif self.state == "reply" and tick - self.since > REPLY_TIMEOUT_NS:
             self.state, self.since = "quiet", tick
         elif self.state == "barge" and tick >= self.wait_until:
-            self.turns[-1] |= {"kind": step["kind"], "at_s": step["at_s"]} | self.play(
-                n, interjection
-            )
+            self.turns[-1] |= self.play(n, interjection)
             self.state = "interject"
         elif self.state == "quiet" and (
             tick - max(self.agent_last, self.since) >= QUIET_NS
@@ -809,4 +808,5 @@ def converse(
     remote_bye = s.run(conv.source, sink, until)
     if not heard.is_set():  # by the deadline, or the agent hung up first
         raise s.no_media((CLOCK.now() - t0) / 1e9)
-    return s.meta(seed, remote_bye) | {"turns": conv.turns}
+    planned = [step["kind"] for _, _, step in lines]  # `turns` ends where the agent hung up
+    return s.meta(seed, remote_bye) | {"planned": planned, "turns": conv.turns}
