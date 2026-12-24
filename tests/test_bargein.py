@@ -100,7 +100,9 @@ def test_pooled_counts_stops_per_clip(tmp_path: Path, monkeypatch: pytest.Monkey
     }
     for name in by_run:
         (tmp_path / name).mkdir()
-        log = {"pt": g711.PCMA, "turns": [{"kind": "cough"}] if name == "b" else []}
+        log: dict[str, Any] = {"pt": g711.PCMA}
+        if name == "b":  # one prompt unanswered, and a hang-up before the second
+            log |= {"turns": [{"kind": "cough"}], "planned": ["cough", "interrupt"]}
         (tmp_path / name / "caller.json").write_text(json.dumps(log))
     monkeypatch.setattr(bargein, "turns", lambda run: by_run[run.name])
     text = bargein.pooled({"clean": [tmp_path / "a"], "lte": [tmp_path / "b"]})
@@ -111,3 +113,4 @@ def test_pooled_counts_stops_per_clip(tmp_path: Path, monkeypatch: pytest.Monkey
     assert "| clean | backchannel | 1 | 1/2 |" in text  # the stop rate leaves it out too
     assert "| cough | cough-c1-0 |  | - | 0/1 |" in per_clip
     assert "never answered, not counted above: lte 1." in per_clip
+    assert "the agent having hung up, not counted above: lte 1." in per_clip

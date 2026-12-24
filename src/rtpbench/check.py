@@ -87,7 +87,7 @@ def measure(out: Path) -> dict[str, Any]:
     """What a judged target run directory holds that a policy reads: verdicts per profile and
     case over the repeats, and per profile each latency and barge-in call's turns (ms; None
     unanswered or not stopped), leaving out turns timed across a clock step, and the barge-in
-    prompts the agent never answered; check.json.
+    turns the caller did not make (`bargein.missed`); check.json.
 
     A latency or barge-in call has its directory before it is placed, and a run cut short
     writes no conditions.json: a profile with no such directory did not request the call."""
@@ -127,18 +127,20 @@ def measure(out: Path) -> dict[str, Any]:
             kinds: dict[str, list[float | None]] = {k: [] for k in bargein.KINDS}
             for t in _lines(run / "turns.jsonl"):
                 ms = t["measured_ms"]["wire/gate"] if bargein._stopped(t, "wire/gate") else None
-                onset = t["onset_ns"]
                 if bargein.ended(t, bar.lo if bar else 0):
                     entry["ended"] += 1
-                elif ms is not None and clock.spans(onset, onset + ms * 1e6, steps, width):
+                elif ms is not None and clock.spans(
+                    t["onset_ns"], t["onset_ns"] + ms * 1e6, steps, width
+                ):
                     entry["stepped"] += 1
                 else:
                     kinds[t["kind"]].append(ms)
             for kind, stops in kinds.items():
                 entry.setdefault("kinds", {}).setdefault(kind, []).append(stops)
-            silent = entry.setdefault("unanswered", dict.fromkeys(bargein.KINDS, 0))
-            for kind, n in bargein.unanswered(run).items():
-                silent[kind] += n
+            for key, by_kind in zip(("unanswered", "unreached"), bargein.missed(run), strict=True):
+                total = entry.setdefault(key, dict.fromkeys(bargein.KINDS, 0))
+                for kind, n in by_kind.items():
+                    total[kind] += n
     return {
         "target": conds.get("target"),
         "image": conds.get("image"),
@@ -263,10 +265,14 @@ def evaluate(
         for kind, limits in kinds.items():
             turns = entry.get("kinds", {}).get(kind, [])
             # nothing to interrupt: not stopped, and later than any limit
-            silent = [math.inf] * entry.get("unanswered", {}).get(kind, 0)
-            if silent:
-                what = f"{len(silent)} prompt(s) the agent never answered, counted as not stopped"
-                row(profile, f"barge-in {kind}", None, what)
+            silent: list[float] = []
+            for key, what in (
+                ("unanswered", "prompt(s) the agent never answered"),
+                ("unreached", "turn(s) never reached, the agent having hung up"),
+            ):
+                if n := entry.get(key, {}).get(kind, 0):
+                    silent += [math.inf] * n
+                    row(profile, f"barge-in {kind}", None, f"{n} {what}, counted as not stopped")
             said, stops = _flat(turns, math.inf) + silent, _flat(turns, None)
             if "stopped" in limits:
                 share = len(stops) / len(said) if said else 0.0
