@@ -86,7 +86,8 @@ def _lines(path: Path) -> Iterator[dict[str, Any]]:
 def measure(out: Path) -> dict[str, Any]:
     """What a judged target run directory holds that a policy reads: verdicts per profile and
     case over the repeats, and per profile each latency and barge-in call's turns (ms; None
-    unanswered or not stopped), leaving out turns timed across a clock step; check.json.
+    unanswered or not stopped), leaving out turns timed across a clock step, and the barge-in
+    prompts the agent never answered; check.json.
 
     A latency or barge-in call has its directory before it is placed, and a run cut short
     writes no conditions.json: a profile with no such directory did not request the call."""
@@ -135,6 +136,9 @@ def measure(out: Path) -> dict[str, Any]:
                     kinds[t["kind"]].append(ms)
             for kind, stops in kinds.items():
                 entry.setdefault("kinds", {}).setdefault(kind, []).append(stops)
+            silent = entry.setdefault("unanswered", dict.fromkeys(bargein.KINDS, 0))
+            for kind, n in bargein.unanswered(run).items():
+                silent[kind] += n
     return {
         "target": conds.get("target"),
         "image": conds.get("image"),
@@ -179,10 +183,11 @@ def _shift(
         picked = [rng.choice(calls) for _ in calls]
         return statistics.median(rng.choice(c) for c in picked for _ in c)
 
-    d = statistics.median(x for c in now for x in c) - statistics.median(
-        x for c in before for x in c
-    )
-    shifts = sorted(draw(now) - draw(before) for _ in range(RESAMPLES))
+    def change(b: float, a: float) -> float:  # inf (unanswered) on both sides is none, not nan
+        return 0.0 if a == b else a - b
+
+    d = change(*(statistics.median(x for c in calls for x in c) for calls in (before, now)))
+    shifts = sorted(change(a=draw(now), b=draw(before)) for _ in range(RESAMPLES))
     return d, analyze._pct(shifts, 0.025), analyze._pct(shifts, 0.975)
 
 
@@ -257,12 +262,17 @@ def evaluate(
         hi = _hi(cases.STOP, profile, entry["codecs"])
         for kind, limits in kinds.items():
             turns = entry.get("kinds", {}).get(kind, [])
-            said, stops = _flat(turns, math.inf), _flat(turns, None)
+            # nothing to interrupt: not stopped, and later than any limit
+            silent = [math.inf] * entry.get("unanswered", {}).get(kind, 0)
+            if silent:
+                what = f"{len(silent)} prompt(s) the agent never answered, counted as not stopped"
+                row(profile, f"barge-in {kind}", None, what)
+            said, stops = _flat(turns, math.inf) + silent, _flat(turns, None)
             if "stopped" in limits:
                 share = len(stops) / len(said) if said else 0.0
                 detail = f"stopped {len(stops)}/{len(said)}, at least {limits['stopped']:.0%}"
                 row(profile, f"barge-in {kind}", bool(said) and share >= limits["stopped"], detail)
-            for ok, detail in _over(stops, limits, hi):
+            for ok, detail in _over(stops + silent, limits, hi):
                 row(profile, f"barge-in {kind}", ok, f"stop time {detail}")
 
     tolerance = policy.get("regression", {})
