@@ -64,14 +64,27 @@ transit against the earliest packet, grows with it until the next step. Each run
 wall clock's rate between steps (`clock_rate_ppm`, from the steps' net size), and summaries
 warn above 100 ppm. Virtual machines are prone to both. One WSL2 guest's clock stepped back
 25-80 ms about every 30 s, so it ran 800-2,700 ppm fast and late read up to 25-80 ms high just
-before each step; Hyper-V's clocksource brought its steps down to about 4 ms. Another lost 6% of
-real time and was stepped forward about 1.6 s every 31 s on either clocksource, so no timing
-taken on it holds. On WSL2, a `calibrate` run before and after switching from the default `tsc`
+before each step; Hyper-V's clocksource brought its steps down to about 4 ms.
+
+Another lost 3-6% of real time and jumped forward by up to 1.6 s, on either clocksource, while
+`systemd-timesyncd` ran in its two distros: WSL corrects the guest's clock too, and all distros
+share one kernel clock. With `systemd-timesyncd` off in both, 41 minutes of calibration on that
+machine saw no step and a rate within 25 ppm of the raw clock's (`CLOCK_MONOTONIC_RAW`). On WSL2,
+turn it off in every distro, then run `calibrate` and read what it says about steps and rate:
+
+```sh
+sudo systemctl disable --now systemd-timesyncd
+```
+
+If the clock is still off, a `calibrate` run before and after switching from the default `tsc`
 clocksource to Hyper-V's shows whether that helps:
 
 ```sh
 echo hyperv_clocksource_tsc_page | sudo tee /sys/devices/system/clocksource/clocksource0/current_clocksource
 ```
+
+A good clock is not enough: a timing run also needs an otherwise idle host. On the same machine,
+with Windows busy and four stacks at once, packets left up to 67 ms late.
 
 ## Running stacks in parallel
 
