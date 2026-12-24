@@ -18,6 +18,7 @@ the agent's reply before its cut that reached the caller.
 
 import json
 import random
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -135,6 +136,13 @@ def turns(run: Path) -> list[dict[str, Any]]:
     return out
 
 
+def unanswered(run: Path) -> Counter[str]:
+    """Interjections planned after a prompt the agent never answered, by kind: with no speech to
+    cut into, the caller did not make them, and `turns` has no record of them."""
+    log = json.loads((run / "caller.json").read_text())
+    return Counter(t["kind"] for t in log.get("turns", []) if not t.get("speech"))
+
+
 def summarize(runs: dict[str, list[Path]]) -> str:
     """Measured stop rate and stop time per interjection kind; with a reference agent's log
     also the error against truth and the stopped-or-not confusion. The runs under one name (one
@@ -249,6 +257,8 @@ def pooled(runs: dict[str, list[Path]], steps: list[dict[str, Any]] | None = Non
         [kind, clip, WORDS.get(clip, ""), *(_share(clips[kind, clip].get(p)) for p in runs)]
         for kind, clip in order
     ]
+    silent = {p: n for p, dirs in runs.items() if (n := sum(unanswered(d).total() for d in dirs))}
+    never = ", ".join(f"{p} {n}" for p, n in silent.items())
     return (
         "Barge-in: whether the agent stopped within 2 s of the interjection's onset, and its stop "
         "time (ms, gate, wire) when it did, every turn of every run. True value = measured - "
@@ -259,6 +269,7 @@ def pooled(runs: dict[str, list[Path]], steps: list[dict[str, Any]] | None = Non
         + "\nPer clip: stopped / turns, over the same turns, and those left out as ended before; "
         "interruptions are the caller's lines (--lines), backchannels and coughs the corpus's.\n\n"
         + analyze._table(["interjection", "clip", "words", *runs], per_clip)
+        + (f"\nPrompts the agent never answered, not counted above: {never}.\n" if never else "")
         + "\nEach turn: a line of PROFILE/REPEAT/barge-in/turns.jsonl (results.json holds "
         "the cases only; rtpbench check gathers the turns into check.json).\n"
     )

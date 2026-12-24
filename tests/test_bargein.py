@@ -100,7 +100,8 @@ def test_pooled_counts_stops_per_clip(tmp_path: Path, monkeypatch: pytest.Monkey
     }
     for name in by_run:
         (tmp_path / name).mkdir()
-        (tmp_path / name / "caller.json").write_text(json.dumps({"pt": g711.PCMA}))
+        log = {"pt": g711.PCMA, "turns": [{"kind": "cough"}] if name == "b" else []}
+        (tmp_path / name / "caller.json").write_text(json.dumps(log))
     monkeypatch.setattr(bargein, "turns", lambda run: by_run[run.name])
     text = bargein.pooled({"clean": [tmp_path / "a"], "lte": [tmp_path / "b"]})
     per_clip = text[text.index("Per clip") :]
@@ -109,3 +110,4 @@ def test_pooled_counts_stops_per_clip(tmp_path: Path, monkeypatch: pytest.Monkey
     assert "| backchannel | tts-cori-bc | Yeah | 1/1, 1 ended before | 0/1 |" in per_clip
     assert "| clean | backchannel | 1 | 1/2 |" in text  # the stop rate leaves it out too
     assert "| cough | cough-c1-0 |  | - | 0/1 |" in per_clip
+    assert "never answered, not counted above: lte 1." in per_clip

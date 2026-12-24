@@ -165,6 +165,24 @@ def test_barge_in_share_stopped_and_stop_time(tmp_path: Path) -> None:
     assert "stopped 9/10" in rows[0][3]
 
 
+def test_prompts_never_answered_count_against_barge_in(tmp_path: Path) -> None:
+    """The agent stops both times it is interrupted, and never answers the other 8 prompts."""
+    d = _run(tmp_path / "d", {}, stops=[[("interrupt", 200.0)] * 2])
+    turns = [{"kind": "interrupt", "speech": [[0, 800]]}] * 2 + [{"kind": "interrupt"}] * 8
+    (d / "clean/01/barge-in/caller.json").write_text(json.dumps({"pt": PCMU, "turns": turns}))
+    now = check.measure(d)
+    limits = {"interrupt": {"stopped": 0.9, "p95": 600}, "cough": {"stopped": 0}}
+    rows, ok = check.evaluate(now, {"barge-in": {"clean": limits}})
+    assert not ok
+    assert [r[1:3] for r in rows[:3]] == [
+        ["barge-in interrupt", "note"],
+        ["barge-in interrupt", "FAIL"],
+        ["barge-in interrupt", "FAIL"],
+    ]
+    assert rows[1][3] == "stopped 2/10, at least 90%"
+    assert check._shaped(json.loads(json.dumps(now)))  # as --previous reads it back
+
+
 def test_turns_across_a_clock_step_are_left_out(tmp_path: Path) -> None:
     step = {"wall_ns": [2 * 10**10, 2 * 10**10 + 1], "step_ms": 5.0}  # in turn 2's latency
     d = check.measure(_run(tmp_path / "d", {}, latency=[[1000, 1000, 1000]], steps=[step]))
@@ -207,6 +225,17 @@ def test_regression_beyond_noise_and_tolerance(tmp_path: Path) -> None:
     rows, ok = check.evaluate(pcma, tolerance, before)
     assert ok
     assert "codec differs" in rows[0][3]
+
+
+def test_an_unchanged_agent_that_misses_turns_is_no_regression(tmp_path: Path) -> None:
+    """Half the turns unanswered on both sides: a resample's median is often none on both, and
+    inf - inf is nan, which sorts anywhere."""
+    calls: list[list[float | None]] = [[900.0] * 6 + [None] * 6]
+    before = check.measure(_run(tmp_path / "before", {}, latency=calls))
+    now = check.measure(_run(tmp_path / "now", {}, latency=calls))
+    rows, ok = check.evaluate(now, {"regression": {"latency": 50}}, before)
+    assert ok, rows
+    assert "p50 +0 ms (95% interval -inf .. +inf)" in rows[0][3]
 
 
 def test_cli_exit_codes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
