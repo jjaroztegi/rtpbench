@@ -191,6 +191,7 @@ class Session:
         # methods whose next request from the far end goes unanswered, as if lost; those it lost
         self.lose: set[str] = set()
         self.lost: list[sip.Message] = []
+        self.answered: dict[str, bytes] = {}  # by branch: our SDP in the ACK, or 200, to an INVITE
         self.remote_bye = False
         self.addr, self.pt = ("", 0), 0
         self.seq0 = first_seq(bool(self.offered)) if seq0 is None else seq0
@@ -234,8 +235,18 @@ class Session:
             return
         if not initial:
             req = self.invites.get(msg.branch)
-            self.dialog.ack(msg, self._answer(msg) if req is not None and not req.body else b"")
-            if req is not None and req.body:  # the answer to our re-offer
+            if any(r.branch == msg.branch and r.status >= 200 for r in self.responses[:-1]):
+                # a copy, maybe from before a later change: ACK it as before, and that is all
+                self.dialog.ack(
+                    msg, self.answered.get(msg.branch, b"") if req and not req.body else b""
+                )
+                return
+            if req is not None and not req.body:
+                self.answered[msg.branch] = self._answer(msg)
+                self.dialog.ack(msg, self.answered[msg.branch])
+                return
+            self.dialog.ack(msg)
+            if req is not None:  # the answer to our re-offer
                 answer = sip.parse_sdp(msg.body)
                 if self.offered:
                     self._srtp(answer, answer=True)
@@ -281,7 +292,7 @@ class Session:
         else:
             line = next((c for c in srtp.usable(sdp) if c[1] in suites), None)
         if line is None:
-            given = ", ".join(map(srtp.keyless, sdp.crypto)) or f"no a=crypto, {sdp.proto}"
+            given = ", ".join(map(srtp.named, sdp.crypto)) or f"no a=crypto, {sdp.proto}"
             ours = ", ".join(f"{n} {s}" for n, s in lines) if answer else ", ".join(suites)
             what = "takes no SRTP line of our offer," if answer else "has no SRTP suite of"
             raise sip.SipError(f"the agent's SDP {what} {ours} ({given})")
@@ -369,13 +380,19 @@ class Session:
             return
         self.requests.append(req)
         if req.method == "ACK":
-            if req.body:  # the answer to our offer in a 2xx
+            copy = any(
+                r.method == "ACK" and r.get("cseq") == req.get("cseq") for r in self.requests[:-1]
+            )
+            if req.body and not copy:  # the answer to our offer in a 2xx
                 answer = sip.parse_sdp(req.body)
                 if self.offered:
                     self._srtp(answer, answer=True)
                 self._follow(answer)
             return
         if req.method == "INVITE":  # a refresh, or a change we take as it comes
+            if req.branch in self.answered:  # a copy
+                self.dialog.reply(req, 200, "OK", self.answered[req.branch])
+                return
             port = self.rtp.getsockname()[1]
             try:
                 crypto = self._crypto(sip.parse_sdp(req.body) if req.body else None)
@@ -384,6 +401,7 @@ class Session:
                 return
             self._follow(sip.parse_sdp(req.body))
             sdp = sip.sdp(self.dialog.local_ip, port, [self.pt], origin=self.origin, crypto=crypto)
+            self.answered[req.branch] = sdp
             self.dialog.reply(req, 200, "OK", sdp)
             return
         self.dialog.reply(req, *((202, "Accepted") if req.method == "REFER" else ()))

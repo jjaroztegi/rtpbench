@@ -1438,9 +1438,9 @@ def check_codec_change_key(w: Wire) -> Result:
     """As `check_codec_change`, the re-INVITE offering another SRTP key than the INVITE."""
     r = check_codec_change(w)
     first, change = w.find(lambda m: m.method == "INVITE", sent=True), _reoffer(w)
-    offers = [{key for _, _, key in _crypto(x[1])} for x in (first, change) if x]
+    offers = [{key[: srtp.KEY] for _, _, key in _crypto(x[1])} for x in (first, change) if x]
     fresh = len(offers) == 2 and bool(offers[1]) and not offers[0] & offers[1]
-    r.checks.insert(0, Check("re-INVITE offers a new key", fresh or None))
+    r.checks.insert(0, Check("re-INVITE offers a new master key", fresh or None))
     return r
 
 
@@ -1464,10 +1464,11 @@ def _crypto(m: sip.Message) -> list[tuple[int, str, bytes]]:
 
 
 def _sent_after(packets: list[analyze.Auth], t: int) -> list[bool | None]:
-    """Whether each packet was sent once the agent had handled a request at `t`, MEDIA_GRACE_MS
-    later, and not just captured then. One that a later one of its source, or a new source,
-    overtook is dated by its timestamp; None if it is from before the agent moved its media and
-    nothing older of its source tells what its timestamp means."""
+    """Whether each packet was sent once its side had handled a message at `t`, MEDIA_GRACE_MS
+    later, and not just captured then. One whose timestamp puts it before is old if a later one of
+    its source, or a new source, overtook it, and new if it came PAUSE_NS late, which is a clock
+    that stood still in a pause. Else, None: lost packets may hide that it was overtaken, as may
+    nothing captured of its source before."""
     out: list[bool | None] = []
     newest: dict[tuple[int, int], analyze.Auth] = {}  # by source: its highest packet yet
     source, grace = (0, 0), t + MEDIA_GRACE_MS * 1_000_000
@@ -1482,46 +1483,68 @@ def _sent_after(packets: list[analyze.Auth], t: int) -> list[bool | None]:
             source = own if a.counter >= source[0] else source
         behind = analyze.signed(a.head.seq - last.head.seq, 16) < 0
         sent = last.t + analyze.signed(a.head.ts - last.head.ts, 32) * rtp.SAMPLE_NS
-        out.append(a.t > grace and not (sent <= grace and (behind or own != source)))
-        if not behind:
+        after: bool | None = a.t > grace
+        if after and sent <= grace:
+            if behind:
+                after = False
+            elif a.t - sent < analyze.PAUSE_NS:
+                after = None if own == source else False
+        out.append(after)
+        if not behind and after is not None:
             newest[own] = a
     return out
 
 
-def _on_answer(w: Wire, offer: sip.Message, t: int) -> list[Check]:
-    """SRTP after the 2xx at `t` to the caller's re-INVITE `offer`: from then on the agent sends
-    under the key of the line it accepted and the caller, up to the end of its question, under
-    its own of that line, or the reply proves nothing. (`srtp_faults` has an answer that accepts
-    none.)"""
-    lines = w.negotiated.lines.get((True, offer.get("cseq").split()[0]))
-    if lines is None:
+def _in_force(w: Wire, caller: bool) -> list[bool | None]:
+    """Whether the key that opened each of a side's SRTP packets was in force when it was sent:
+    that of the latest exchange agreed by then or, for MEDIA_GRACE_MS, of the one before, until
+    the source has gone on to the later key; or of an exchange under way. None: the capture does
+    not tell when it was sent."""
+    auth, at = w.up_auth if caller else w.down_auth, [t for t, _, _ in w.msgs]
+    terms = w.negotiated.terms[caller]
+    agreed = [x for x in terms if x.agreed is not None]
+    after = {
+        i: _sent_after(auth, at[i]) for x in terms for i in (x.agreed, x.ended) if i is not None
+    }
+    least: dict[tuple[int, int], int] = {}  # by source: the exchange its key has got to
+    out: list[bool | None] = [None] * len(auth)
+    for n in sorted(range(len(auth)), key=lambda n: auth[n].index):
+        a = auth[n]
+        own, known = (a.counter, a.head.ssrc), a.t + MEDIA_GRACE_MS * 1_000_000
+        past = [(k, after[x.agreed][n]) for k, x in enumerate(agreed) if x.agreed is not None]
+        sure = max([least.get(own, 0), *(k for k, late in past if late)])
+        maybe = max([sure, *(k for k, late in past if late is None)])
+        fits = [k for k, x in enumerate(agreed) if x.key == a.key and at[x.offered] <= known]
+        if fits and fits[-1] >= sure:
+            least[own] = next(k for k in fits if k >= sure)
+            out[n] = True if fits[-1] >= maybe else None
+            continue
+        # under a key that only a 1xx answered with, until the final response
+        ends = [
+            False if x.ended is None else after[x.ended][n]
+            for x in terms
+            if x.agreed is None and x.key == a.key and at[x.offered] <= known
+        ]
+        out[n] = True if False in ends else None if None in ends else False
+    return out
+
+
+def _asked_secure(w: Wire, offer: sip.Message, t: int) -> list[Check]:
+    """The caller's packets from the 2xx at `t` to its re-INVITE `offer` up to the end of its
+    question all opened, and the question was under the caller's key agreed by then, or the reply
+    proves nothing. (`srtp_faults` has the agent's packets, and an answer that agrees on none.)"""
+    said = w.said()
+    if (True, offer.get("cseq").split()[0]) not in w.negotiated.lines or said is None:
         return []
-    ours, theirs = lines[True][1:], lines[False][1:]
-    first: dict[tuple[int, int], int] = {}  # by source, its lowest index under the answer's key
-    for a in w.down_auth:
-        if a.t > t and a.key == theirs:
-            own = a.counter, a.head.ssrc
-            first[own] = min(a.index, first.get(own, a.index))
-    opened: list[bool | None] = []
-    for a, after in zip(w.down_auth, _sent_after(w.down_auth, t), strict=True):
-        if a.key is None or a.key == theirs:
-            if a.t > t and (after or a.key is None):
-                opened.append(a.key == theirs)
-        elif after or (a.t > t and a.index > first.get((a.counter, a.head.ssrc), a.index)):
-            opened.append(False)
-        elif after is None:
-            opened.append(None)
-    detail = f"{opened.count(True)} of {len(opened)} packets do"
-    good = False if False in opened or not opened else None if None in opened else True
-    checks = [Check("agent SRTP opens with the answer's key", good, detail)]
-    if (said := w.said()) is not None:
-        start = said[0] - rtp.PTIME_NS  # its first sample is within a packet
-        asked = [a for a in w.up_auth if t < a.t <= said[1] and (a.t > start or a.key is None)]
-        under = [a.key == ours for a in asked]
-        detail = f"{sum(under)} of {len(under)} packets did"
-        name = "caller's question went out under its accepted key"
-        checks.append(Check(name, (bool(under) and all(under)) or None, detail))
-    return checks
+    agreed = [
+        (w.msgs[x.agreed][0], x.key) for x in w.negotiated.terms[True] if x.agreed is not None
+    ]
+    start = said[0] - rtp.PTIME_NS  # its first sample is within a packet
+    asked = [a for a in w.up_auth if t < a.t <= said[1] and (a.t > start or a.key is None)]
+    under = [a.key == [key for u, key in agreed if u < a.t][-1] for a in asked]
+    detail = f"{sum(under)} of {len(under)} packets did"
+    name = "caller's question went out under its accepted key"
+    return [Check(name, (bool(under) and all(under)) or None, detail)]
 
 
 def check_reinvite(w: Wire) -> Result:
@@ -1577,10 +1600,12 @@ def check_codec_change(w: Wire) -> Result:
     media = [a for a in w.down_auth if a.key] if w.log.get("srtp") else plain
     sent_after = _sent_after(media, resp[0])
     after = {a.head.pt for a, sent in zip(media, sent_after, strict=True) if sent}
+    maybe = {a.head.pt for a, sent in zip(media, sent_after, strict=True) if sent is None}
     detail = "payload types " + (" ".join(map(str, sorted(after))) or "none")
-    r.checks.append(Check(f"agent RTP is {name} after it", after == {law}, detail))
+    switched = after == {law} and (maybe <= {law} or None)
+    r.checks.append(Check(f"agent RTP is {name} after it", switched, detail))
     if ok and w.log.get("srtp"):
-        r.checks += _on_answer(w, change[1], resp[0])
+        r.checks += _asked_secure(w, change[1], resp[0])
     return _replies(w, r)
 
 
@@ -1888,6 +1913,11 @@ def srtp_faults(w: Wire) -> list[Check]:
         if failed := sum(a.key is None for a in auth):
             detail = f"{failed} of {len(auth)} packets do not"
             checks.append(Check(f"{who}'s SRTP authenticates", bad, detail))
+        held = [ok for a, ok in zip(auth, _in_force(w, who == "caller"), strict=True) if a.key]
+        if wrong := sum(not ok for ok in held):
+            detail = f"{wrong} of {len(held)} packets are not, or may not be"
+            name = f"{who}'s SRTP is under the key in force"
+            checks.append(Check(name, bad if False in held else None, detail))
         spans: dict[tuple[int, int], list[int]] = {}  # by source: its lowest and highest index
         for a in auth:
             if a.key:

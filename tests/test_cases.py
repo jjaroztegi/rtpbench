@@ -692,7 +692,7 @@ def test_srtp_after_a_codec_change_opens_with_the_answers_key() -> None:
     msgs[-1][2].body = body(g711.PCMA, new)
     seq0 = 65536 - 25  # wraps before the change, at 1 s
 
-    def judged(key: bytes, index: int) -> bool | None:
+    def judged(key: bytes, index: int) -> bool:
         grams = []
         for k in range(100):
             before = k < 50
@@ -702,10 +702,8 @@ def test_srtp_after_a_codec_change_opens_with_the_answers_key() -> None:
             grams.append(pcap.Datagram(k * 20_000_000, "b", 1, "a", 4000, data))
         cap = analyze.split(grams, ("a", 4000), srtp.Negotiation([m[1:] for m in msgs]))
         log = {"pt": g711.PCMA, "ssrc": 0, "srtp": suite}
-        r = cases.check_codec_change(
-            Wire(log, None, msgs, cap.up, cap.down, down_auth=cap.down_auth)
-        )
-        return next(c.ok for c in r.checks if c.name == "agent SRTP opens with the answer's key")
+        w = Wire(log, None, msgs, cap.up, cap.down, down_auth=cap.down_auth)
+        return not cases.srtp_faults(w)
 
     assert judged(new, 0)
     assert judged(old, 0) is False

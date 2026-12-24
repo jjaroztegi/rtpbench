@@ -74,16 +74,26 @@ In every case over SRTP, these fail the agent, by name:
 
 - an answer that takes no line of the offer (its tag and suite), or has more than one line
   (RFC 4568 5.1.2, 7.1.2)
-- an answer whose key is one of the caller's (7.1.2)
-- a new media address or port without a new key, or whose rollover counter does not start at 0
-  (7.1.4)
-- a packet that the negotiated keys do not open
+- an answer whose master key is one of the caller's (7.1.2); the salt is no part of it (6.1)
+- a new media address or port without a new master key, or whose rollover counter does not start
+  at 0 (7.1.4)
+- a packet that the negotiated keys do not open, or under a key not in force when it was sent
+
+A key is in force from the 2xx that agrees on it, or the ACK when the 2xx made the offer, until the
+next. The one before may still be used for 500 ms, but not once the stream has gone on to the new
+one. An answer in a 1xx holds only until the final response, and a refused offer changes nothing
+(RFC 3261 14.1).
 
 The captured packets must also show that the case tested what it says, or it is inconclusive: a
 wrap counts once the caller's packets have opened at rollover counters 0 and 1, `codec-change-wrap`
 needs the caller's SSRC, suite and key to stay, and `codec-change-key` its question under the new
 key. A source whose first captured packet is already at rollover counter 1 is inconclusive too:
-what came before was lost, or it started there.
+what came before was lost, or it started there. So is a packet under the old key or codec, plain
+RTP too, that came late by less than a second with no later one before it: lost packets may hide
+that it was overtaken.
+
+Not judged: the MUSTs for an answer in a 1xx, RTCP (SRTCP is left out, not authenticated), an
+INVITE that forks (its first 2xx counts), and a second codec change in one call.
 
 An agent may send RTP only while it speaks (silence suppression, RFC 3551 4.1). When it sent
 nothing for a second before a hold or a refresh, its silence afterwards is not the request's

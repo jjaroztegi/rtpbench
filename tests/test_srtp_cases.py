@@ -86,7 +86,7 @@ class Call:
     answer: dict[str, Any] = field(default_factory=dict)  # `body` of the answer to the re-INVITE
     offer: dict[str, Any] = field(default_factory=dict)  # and of the re-INVITE
 
-    def wire(self, edit: Callable[[Sent], Sent | None] = lambda s: s) -> Wire:
+    def messages(self) -> list[tuple[int, bool, sip.Message]]:
         first, change = (
             sip.Message(
                 "INVITE sip:agent@x SIP/2.0",
@@ -98,7 +98,15 @@ class Call:
         ok = sip.response(first, 200, "OK", "t", body(0, self.c))
         taken = sip.response(change, 200, "OK", "t", body(8, self.d, **self.answer))
         msgs = [(0, True, first), (1, False, ok), (999 * MS, True, change)]
-        msgs.append((1000 * MS - 1, False, taken))
+        return [*msgs, (1000 * MS - 1, False, taken)]
+
+    def wire(
+        self,
+        edit: Callable[[Sent], Sent | None] = lambda s: s,
+        more: tuple[tuple[int, bool, sip.Message], ...] = (),
+    ) -> Wire:
+        """`more`: messages after the re-INVITE."""
+        msgs = sorted([*self.messages(), *more], key=lambda m: m[0])
         sent = []
         for n in range(200):
             old = n < CHANGE
@@ -134,11 +142,28 @@ def test_a_caller_still_on_its_old_key_proves_nothing() -> None:
     call = Call()
     r = call.judged(lambda s: replace(s, key=call.a) if s.up else s)
     assert r.verdict == "inconclusive"
-    assert notes(r) == ["caller's question went out under its accepted key"]
+    assert notes(r) == [
+        "caller's SRTP is under the key in force",
+        "caller's question went out under its accepted key",
+    ]
 
 
 def test_a_caller_packet_that_does_not_authenticate_proves_nothing() -> None:
     assert Call().judged(lambda s: replace(s, corrupt=s.up and s.n == 95)).verdict == "inconclusive"
+
+
+def test_a_new_salt_is_no_new_master_key() -> None:
+    call = Call()
+    call.b = call.a[: srtp.KEY] + call.b[srtp.KEY :]
+    r = call.judged()
+    assert (r.verdict, notes(r)) == ("inconclusive", ["re-INVITE offers a new master key"])
+
+
+def test_a_key_used_before_it_was_offered_fails() -> None:
+    call = Call()
+    r = call.judged(lambda s: replace(s, key=call.d) if not s.up and s.n == 10 else s)
+    assert (r.verdict, notes(r)) == ("fail", ["agent's SRTP is under the key in force"])
+    assert r.checks[0].detail.startswith("1 of 200 ")  # and it is no switch to that key
 
 
 def test_an_agent_on_its_old_key_fails_even_once_and_padded() -> None:
@@ -152,7 +177,7 @@ def test_an_agent_on_its_old_key_fails_even_once_and_padded() -> None:
     one = Sent(False, 95, call.c, call.down0 + 95, 2)
     hidden = next(n for n in range(1, 80) if not rtp.parse(replace(one, pad=n).gram().payload))
     r = call.judged(stale)
-    assert notes(r) == ["agent SRTP opens with the answer's key"]
+    assert notes(r) == ["agent's SRTP is under the key in force"]
     assert r.verdict == "fail"
 
 
@@ -219,7 +244,10 @@ def test_an_agent_switches_keys_once_and_soon() -> None:
 
     assert old(50, 53) == "pass"
     assert old(52, 54) == "fail"
-    assert old(90, 90, stopped=40) == "fail"
+    assert old(90, 90, stopped=60) == "pass"  # not sent
+    assert old(110, 110, stopped=60) == "fail"
+    assert old(90, 90, stopped=40) == "inconclusive"  # or lost packets after it, and it was late
+    assert old(90, 149, stopped=40) == "fail"
 
 
 @pytest.mark.parametrize(("moved", "verdict"), [(True, "pass"), (False, "fail")])
@@ -232,6 +260,7 @@ def test_a_new_key_at_a_new_address_starts_a_new_rollover_counter(
         lambda s: s if s.up or s.n < CHANGE else replace(s, index=(call.down0 + s.n) & 0xFFFF)
     )
     assert r.verdict == verdict
+    assert ("agent's SRTP authenticates" in notes(r)) != moved
 
 
 def wrap_verdicts(w: Wire) -> tuple[str, str]:
@@ -294,7 +323,14 @@ WRAPS = {"before": 65536 - 25, "after": 65536 - 75, "none": 100}  # the seq a si
     ("key", "moved", "lines", "wrap", "late", "missing"),
     list(
         product(
-            ("new", "kept", "the caller's", "the caller's old"),  # the agent's in its answer
+            (  # the agent's in its answer; a salt of its own makes no new master key
+                "new",
+                "kept",
+                "kept, new salt",
+                "the caller's",
+                "the caller's, new salt",
+                "the caller's old",
+            ),
             (False, True),  # its media address
             (1, 2),  # a=crypto lines in the answer
             WRAPS,  # when the agent's seq wraps, of the change
@@ -307,9 +343,10 @@ def test_every_answer_by_what_was_really_sent(
     key: str, moved: bool, lines: int, wrap: str, late: str, missing: bool
 ) -> None:
     call = Call(down0=WRAPS[wrap])
-    call.d = {"new": call.d, "kept": call.c, "the caller's": call.b, "the caller's old": call.a}[
-        key
-    ]
+    whose = {"new": call.d, "kept": call.c, "the caller's": call.b, "the caller's old": call.a}
+    call.d = whose[key.removesuffix(", new salt")][: srtp.KEY] + call.d[srtp.KEY :]
+    if key in whose:
+        call.d = whose[key]
     call.answer = {"port": 4002} if moved else {}
     if lines == 2:
         call.answer["more"] = (srtp.line(2, S, srtp.master()[S]),)
@@ -336,14 +373,14 @@ def test_every_answer_by_what_was_really_sent(
     if lines == 2:
         broken.append("agent's SDP answer accepts one SRTP line")
     if "caller" in key:
-        broken.append("agent's SRTP key is not the other side's")
-    if moved and key == "kept":
-        broken.append("agent's new media address has a new SRTP key")
-    assert [n for n in notes(r) if "SDP" in n or "SRTP key" in n] == broken
+        broken.append("agent's SRTP master key is not the other side's")
+    if moved and "kept" in key:
+        broken.append("agent's new media address has a new SRTP master key")
+    assert [n for n in notes(r) if "SDP" in n or "master key" in n] == broken
     undated = moved and wrap == "after" and missing  # nothing else is left of the old endpoint
-    if broken or (late == "after" and key == "new" and not undated):
+    if broken or (late == "after" and key != "kept" and not undated):
         expected = "fail"
-    elif max(lowest.values()) >= 65536 or (late == "after" and key == "new"):
+    elif max(lowest.values()) >= 65536 or (late == "after" and key != "kept"):
         expected = "inconclusive"
     else:
         expected = "pass"
@@ -398,6 +435,136 @@ def test_every_wrap_by_what_was_really_sent(
     assert kept == (key == ssrc == "kept" and bool(seen))
 
 
+def exchange(
+    n: int, t: int, sent: bool, offer: bytes, status: int, answer: bytes, early: bytes = b""
+) -> tuple[tuple[int, bool, sip.Message], ...]:
+    """A re-INVITE at `t` ms by the caller (`sent`) or the agent, answered 5 ms later."""
+    via, cseq = ("Via", f"SIP/2.0/UDP x;branch=z9hG4bK{n}"), ("CSeq", f"{n} INVITE")
+    req = sip.Message("INVITE sip:x SIP/2.0", [via, cseq], offer)
+    msgs = [(t * MS, sent, req)]
+    if early:
+        msgs.append(((t + 2) * MS, not sent, sip.response(req, 183, "Progress", "t", early)))
+    msgs.append(((t + 5) * MS, not sent, sip.response(req, status, "X", "t", answer)))
+    return tuple(msgs)
+
+
+@pytest.mark.parametrize(
+    ("second", "key", "uses", "copy", "early"),
+    list(
+        product(
+            ("the agent's", "the caller's", "resume", "refused"),
+            ("new", "kept", "first", "salt"),  # the agent's in it
+            ("agreed", "superseded", "proposed"),  # what the agent then sends under
+            (False, True),  # both 200s before come again after it
+            (False, True),  # the agent answers in a 183 first
+        )
+    ),
+)
+def test_every_second_negotiation_by_the_key_in_force(
+    second: str, key: str, uses: str, copy: bool, early: bool
+) -> None:
+    """RFC 3264 8: the latest answer holds; RFC 3261 14.1: a refused offer, 183 or not, leaves
+    the session as it was. A key answered before still opens nothing new."""
+    call = Call()
+    fresh = srtp.master()[S]
+    e = {
+        "new": fresh,
+        "kept": call.d,
+        "first": call.c,
+        "salt": call.d[: srtp.KEY] + fresh[srtp.KEY :],
+    }
+    theirs, ours = body(8, e[key]), body(8, call.b)
+    if second == "resume":
+        held = [sdp.replace(b"sendrecv", b"inactive") for sdp in (body(8, call.d), ours)]
+        more = exchange(3, 2200, False, held[0], 200, held[1])
+        more += exchange(4, 2400, False, theirs, 200, ours)
+    elif second == "the agent's":
+        more = exchange(3, 2400, False, theirs, 200, ours)
+    else:
+        status, final = (491, b"") if second == "refused" else (200, theirs)
+        more = exchange(3, 2400, True, ours, status, final, theirs if early else b"")
+    if copy:
+        first, taken = call.messages()[1][2], call.messages()[3][2]
+        more += ((2500 * MS, False, first), (2510 * MS, False, taken))
+    agreed = call.d if second == "refused" else e[key]
+    used = {"agreed": agreed, "superseded": call.d, "proposed": e[key]}[uses]
+
+    def edit(s: Sent) -> Sent | None:
+        if second == "resume" and 111 <= s.n <= 120:
+            return None
+        return replace(s, key=used) if not s.up and s.n > 120 else s
+
+    r = judge(call.wire(edit, more))
+    assert r.verdict == ("pass" if used == agreed else "fail"), notes(r)
+
+
+def test_a_key_answered_in_a_183_holds_until_the_final_response() -> None:
+    call, new = Call(), srtp.master()[S]
+
+    def judged(first: int, last: int, status: int) -> str:
+        final = body(8, call.d) if status == 200 else b""
+        more = [*exchange(3, 2400, True, body(8, call.b), status, final, body(8, new))]
+        more[2] = (3400 * MS, *more[2][1:])
+        ring = lambda s: replace(s, key=new) if not s.up and first <= s.n <= last else s  # noqa: E731
+        return judge(call.wire(ring, tuple(more))).verdict
+
+    for status in (200, 488):  # with another key in the 200
+        assert judged(125, 165, status) == "pass"
+        assert judged(125, 199, status) == "fail"
+        assert judged(60, 80, status) == "fail"  # before it was offered
+
+
+def test_a_refused_offer_leaves_no_key_behind() -> None:
+    """Not to open packets with, nor as one that its side has used."""
+    call, new, ours = Call(), srtp.master()[S], srtp.master()[S]
+    more = exchange(3, 2400, True, body(8, ours), 488, b"", body(8, new, port=4002))
+    again = exchange(4, 2600, True, body(8, call.b), 200, body(8, new, port=4004))
+    n = srtp.Negotiation([m[1:] for m in [*call.messages(), *more]])
+    assert (True, "3") not in n.lines
+    for up, key in ((True, ours), (False, new)):
+        data = Sent(up, 160, key, 260, 1).gram().payload
+        assert n.sides[up].open(data) is None
+        assert n.sides[up].open(data, early=True) is not None
+    assert srtp.Negotiation([m[1:] for m in [*call.messages(), *more, *again]]).faults == []
+    # nor its rollover counters, for the same address agreed on later
+    again = exchange(4, 2600, True, body(8, call.b), 200, body(8, new, port=4002))
+    n = srtp.Negotiation([m[1:] for m in [*call.messages(), *more, *again]])
+    states = [c.state for c in (*n.sides[False].early.values(), *n.sides[False].contexts.values())]
+    assert len({id(state) for state in states}) == 3
+
+
+def test_a_200_after_a_refusal_still_counts() -> None:
+    """The agent may not send it (RFC 3261 17.2.1), but the caller goes by it; a 183 or another
+    refusal that comes late is a copy."""
+    call, new = Call(), srtp.master()[S]
+    more = list(exchange(3, 2400, True, body(8, call.b), 503, b"", body(8, new)))
+    copies = [m[1:] for m in more[1:]]
+    msgs = [m[1:] for m in [*call.messages(), *more]] + copies
+    n = srtp.Negotiation(msgs)
+    assert [(x.agreed, x.ended) for x in n.terms[False][2:]] == [(None, 6)]
+    msgs.append((False, sip.response(more[0][2], 200, "OK", "t", body(8, new))))
+    n = srtp.Negotiation(msgs)
+    assert n.lines[True, "3"][False] == (1, S, new)
+    assert n.terms[False][-1].agreed == len(msgs) - 1
+
+
+@pytest.mark.parametrize("secured", [True, False])
+@pytest.mark.parametrize(("lost", "verdict"), [(0, "pass"), (32, "inconclusive")])
+def test_late_packets_before_a_gap_may_be_old(secured: bool, lost: int, verdict: str) -> None:
+    def edit(s: Sent) -> Sent | None:
+        if s.up or s.n not in range(CHANGE - 2, CHANGE + lost):
+            return s
+        return replace(s, late_ms=600) if s.n < CHANGE else None
+
+    w = Call().wire(edit)
+    if not secured:
+        del w.log["srtp"]
+        w.up_auth, w.down_auth = [], []
+        for t, _, m in w.msgs:
+            m.body = sip.sdp("10.0.0.1", 4000, [g711.PCMU if t < 900 * MS else g711.PCMA])
+    assert judge(w, "codec-change").verdict == verdict
+
+
 def test_media_under_a_second_line_of_the_answer_fails() -> None:
     call = Call()
     other = srtp.master()[S]
@@ -427,7 +594,7 @@ def test_an_old_key_after_two_changes_is_not_new_at_a_new_address() -> None:
     first, second = body(0, one), body(0, two)
     assert faults(first, second, body(0, one)) == []
     assert faults(first, second, body(0, srtp.master()[S], port=4002)) == []
-    broken = ["agent's new media address has a new SRTP key"]
+    broken = ["agent's new media address has a new SRTP master key"]
     assert faults(first, second, body(0, one, port=4002)) == broken
     assert faults(first, second, body(0, two, ip="10.0.0.9")) == broken
     assert faults(first, body(0, one, ip="0.0.0.0"), first) == []
@@ -436,9 +603,9 @@ def test_an_old_key_after_two_changes_is_not_new_at_a_new_address() -> None:
 def test_an_offer_in_a_2xx_is_answered_in_the_ack() -> None:
     """A re-INVITE without SDP (RFC 3261 14.1): the agent moves, and the caller answers."""
     ours, theirs, moved = (srtp.master()[S] for _ in range(3))
-    invites = [sip.Message("INVITE x SIP/2.0", [("CSeq", f"{n} INVITE")]) for n in (1, 2)]
+    invites = [sip.Message("INVITE x SIP/2.0", [("CSeq", f"{n} INVITE")]) for n in (1, 2, 3)]
     invites[0].body = body(0, ours)
-    ack = sip.Message("ACK x SIP/2.0", [("CSeq", "2 ACK")], body(0, ours, tag=4))
+    ack = sip.Message("ACK x SIP/2.0", [("CSeq", "3 ACK")], body(0, ours, tag=4))
     offer = body(0, moved, tag=4, port=4002)
     refused = sip.response(invites[1], 488, "No", "t", body(0, ours, port=4006))
     msgs = [
@@ -446,12 +613,14 @@ def test_an_offer_in_a_2xx_is_answered_in_the_ack() -> None:
         (False, sip.response(invites[0], 200, "OK", "t", body(0, theirs))),
         (True, invites[1]),
         (False, refused),  # what it could take, no answer
-        (False, sip.response(invites[1], 200, "OK", "t", offer)),
+        (True, invites[2]),
+        (False, sip.response(invites[2], 200, "OK", "t", offer)),
+        (False, sip.response(invites[2], 200, "OK", "t", offer)),
         (True, ack),
     ]
     n = srtp.Negotiation(msgs)
     assert n.faults == []
-    assert n.lines[True, "2"] == {True: (4, S, ours), False: (4, S, moved)}
+    assert n.lines[True, "3"] == {True: (4, S, ours), False: (4, S, moved)}
     assert [len(n.sides[k].contexts) for k in (True, False)] == [1, 2]
 
 
@@ -543,6 +712,64 @@ def test_media_goes_on_under_the_new_key_to_the_answers_address(
     assert (s.rx.master, s.rx.state) == (theirs, {} if moves else {7: (1, 5)})
 
 
+@pytest.mark.parametrize("secured", [True, False])
+def test_a_copy_of_a_200_or_of_a_request_changes_nothing(
+    secured: bool, secure: tuple[Session, bytes, socket.socket], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An old one, after the agent has moved on: it is answered as before, and that is all."""
+    s, _, _ = secure
+    if not secured:
+        s.offered, s.suite, s.tx, s.rx = [], None, None, None
+    sent: list[sip.Message] = []
+    monkeypatch.setattr(s.dialog, "send", sent.append)
+
+    def reply(req: sip.Message, status: int, reason: str, content: bytes) -> None:
+        sent.append(sip.response(req, status, reason, "t", content))
+
+    monkeypatch.setattr(s.dialog, "reply", reply)
+    call_id = ("Call-ID", s.dialog.call_id)
+
+    def sdp(port: int) -> bytes:
+        key = [srtp.line(1, S, srtp.master()[S])] if secured else None
+        return sip.sdp("127.0.0.1", port, [0], crypto=key)
+
+    def comes(m: sip.Message) -> None:
+        monkeypatch.setattr(s.dialog, "recv", lambda _: m)
+        s.pump(0)
+
+    def request(line: str, n: int, content: bytes) -> sip.Message:
+        via = ("Via", f"SIP/2.0/UDP x;branch=z9hG4bKagent{line}{n}")
+        cseq = ("CSeq", f"{n} {line}")
+        return sip.Message(f"{line} sip:x SIP/2.0", [via, cseq, call_id], content)
+
+    old = []
+    for n, offer in enumerate((sdp(9), b"")):  # ours, and one that asks the agent to offer
+        req = s.dialog.request("INVITE", offer)
+        s.invites[req.branch] = req
+        old.append(sip.response(req, 200, "OK", "t", sdp(5000 + n)))
+        comes(old[-1])
+        assert s.addr[1] == 5000 + n
+    old.append(request("INVITE", 7, sdp(5002)))  # the agent's own, and its answer to ours
+    comes(old[-1])
+    comes(request("INVITE", 8, b""))
+    old.append(request("ACK", 8, sdp(5003)))
+    comes(old[-1])
+    assert s.addr[1] == 5003
+    comes(request("INVITE", 9, sdp(5004)))
+    now = s.addr, s.rx and s.rx.master, s.tx and s.tx.master
+    assert s.addr[1] == 5004
+    before, sent[:] = [m.body for m in sent], []
+    for m in old:
+        comes(m)
+    assert (s.addr, s.rx and s.rx.master, s.tx and s.tx.master) == now
+    assert [(m.method or m.status, m.body) for m in sent] == [
+        ("ACK", b""),
+        ("ACK", before[1]),
+        (200, before[2]),
+    ]
+    assert before[1]
+
+
 def test_a_packet_built_ahead_goes_out_under_the_key_in_use(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -585,6 +812,35 @@ def test_the_caller_refuses_an_answer_to_no_offered_line_without_its_key(
         s._srtp(sip.parse_sdp(sip.sdp("127.0.0.1", 9, [0], crypto=[value])), answer=True)
     assert value.split("inline:")[1] not in str(e.value)
     assert line in str(e.value)
+
+
+def test_no_part_of_a_malformed_line_is_shown() -> None:
+    """Whatever is out of place may be the key: only a valid tag and a known suite are."""
+    call = Call()
+    key = srtp.line(1, S, call.d).split("inline:")[1]
+    for value, known in {
+        f"1 {S} {key}": f"1 {S}",
+        f"1 {S} inlin:{key}": f"1 {S}",
+        f"1 {S} inline: {key}": f"1 {S}",
+        f"1 {S}inline:{key}": "1 no known suite",
+        f"1 {key}": "1 no known suite",
+        key: "no tag no known suite",
+        f"inline:{key} {S}": f"no tag {S}",
+        "1234567890 X": "no tag no known suite",
+        "": "no tag no known suite",
+    }.items():
+        assert srtp.named(value) == known
+        sdp = body(8, call.d).replace(srtp.line(1, S, call.d).encode(), value.encode())
+        s = mock.Mock(_lines=lambda: [(1, S)])
+        for answer in (True, False):
+            with pytest.raises(sip.SipError) as e:
+                Session._srtp(s, sip.parse_sdp(sdp), answer=answer)
+            assert key not in str(e.value)
+        w = call.wire()
+        w.msgs[3][2].body = sdp
+        r = judge(w)
+        assert r.verdict == "fail"
+        assert key not in str(r)
 
 
 def test_no_key_in_the_error_for_a_line_that_cannot_be_used() -> None:

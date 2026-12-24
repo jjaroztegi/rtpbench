@@ -108,7 +108,7 @@ def split(
             head = rtp.header(data)
             if head is None or (head.marker and 64 <= head.pt <= 95):
                 continue  # not RTP, or RTCP on the RTP port (RFC 5761 4)
-            got = keys.sides[from_caller].open(data)
+            got = keys.sides[from_caller].open(data, early=True)
             auth = cap.up_auth if from_caller else cap.down_auth
             if got is None:
                 auth.append(Auth(g.t_ns, head))
