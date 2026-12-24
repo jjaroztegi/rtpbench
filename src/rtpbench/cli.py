@@ -10,6 +10,7 @@ from pathlib import Path
 
 from rtpbench import ROOT, analyze, cases, pcap
 from rtpbench.bench import (
+    OUTBOUND_TARGETS,
     PROFILES,
     SRTP_TARGETS,
     TARGETS,
@@ -62,6 +63,11 @@ def _target_args(args: argparse.Namespace) -> str | None:
         "--advertise": args.advertise,
         "--ca": args.ca,
     }
+    if args.outbound:
+        if args.name not in OUTBOUND_TARGETS:
+            return f"--outbound: with {', '.join(sorted(OUTBOUND_TARGETS))} only"
+        if args.carrier:
+            return "--outbound: not with --carrier"
     if not is_uri(args.name):
         if args.name not in TARGETS:
             return f"NAME|URI: {args.name!r} is neither {', '.join(TARGETS)} nor a sip: URI"
@@ -136,7 +142,7 @@ def _only(
             return f"{n}: not over TCP or TLS"
         if n in cases.CASES and cases.CASES[n].srtp and not srtp:
             return f"{n}: only with --srtp, whose keys and counters it tests"
-        if outbound and n in cases.CASES and not cases.CASES[n].outbound:
+        if outbound and not (n in cases.CASES and cases.CASES[n].outbound):
             return f"{n}: not with --outbound"
     return None
 
@@ -311,6 +317,11 @@ examples:
         "--tls",
         action="store_true",
         help="with --carrier: SIP over TLS to the carrier (a URI says so itself: sips:)",
+    )
+    p.add_argument(
+        "--outbound",
+        action="store_true",
+        help=f"{', '.join(sorted(OUTBOUND_TARGETS))}: {OUTBOUND_HELP}",
     )
 
     p = sub.add_parser("case", description="run one case's caller side (inside a container)")
@@ -530,10 +541,10 @@ example:
         from rtpbench.sip import transport
 
         stream = transport(args.name) != "UDP" if is_uri(args.name) else args.tls
-        srtp = bool(args.srtp)
-        if args.only and (problem := _only(args.only, args.carrier, stream, srtp, CALLS)):
+        srtp, outbound = bool(args.srtp), args.outbound
+        if args.only and (problem := _only(args.only, args.carrier, stream, srtp, CALLS, outbound)):
             parser.error(problem)
-        default = [*cases.names(args.carrier, stream, srtp), *CALLS]
+        default = [*cases.names(args.carrier, stream, srtp, outbound), *(() if outbound else CALLS)]
         names = args.only.split(",") if args.only else default
         if args.lines and (problems := check_lines(args.lines, names)):
             parser.error(f"--lines {args.lines}:\n  " + "\n  ".join(problems))
@@ -559,6 +570,7 @@ example:
                 _suites(args.srtp),
                 args.tls,
                 args.source,
+                outbound,
                 progress=progress,
             )
         print(summary)

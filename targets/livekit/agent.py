@@ -4,15 +4,18 @@ starter agent, set up as targets/aivc sets AI Voice Connector CE: the same instr
 message, voice and tool descriptions, transfers to TRANSFER_TO (LiveKit's documented cold
 transfer, a SIP REFER). Before the worker starts, an inbound trunk for the number rtpbench
 dials (from any address, no auth: LiveKit wants a number, addresses or auth) and a dispatch rule
-that puts each call in its own room, as LiveKit's SIP docs create them.
+that puts each call in its own room, as LiveKit's SIP docs create them. `agent.py call URI` has
+the agent call rtpbench instead: it creates a room whose metadata is the URI, and the worker, which
+joins every new room, calls that before it starts its session, as LiveKit's outbound example does.
 
 Env: AZURE_OPENAI_ENDPOINT, AZURE_OPENAI_API_KEY, AZURE_OPENAI_DEPLOYMENT, TRANSFER_TO,
 LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET; RTPBENCH_SRTP, when set, has the trunk take
-SRTP (off by default in LiveKit).
+SRTP (off by default in LiveKit) and the agent's own calls require it.
 """
 
 import asyncio
 import os
+import secrets
 import sys
 from pathlib import Path
 
@@ -76,8 +79,27 @@ def registered(worker_id: str, info: object) -> None:
     REGISTERED.touch()
 
 
+async def dial(ctx: JobContext, uri: str) -> None:
+    """Call `uri` (sip:USER@HOST) into the job's room; returns once it answers."""
+    user, _, host = uri.removeprefix("sip:").partition("@")
+    request = api.CreateSIPParticipantRequest(
+        trunk=api.SIPOutboundConfig(hostname=host, transport=api.SIPTransport.SIP_TRANSPORT_UDP),
+        sip_number=NUMBER,
+        sip_call_to=user,
+        room_name=ctx.room.name,
+        participant_identity="callee",
+        wait_until_answered=True,
+    )
+    if os.environ.get("RTPBENCH_SRTP"):
+        request.media_encryption = api.SIPMediaEncryption.SIP_MEDIA_ENCRYPT_REQUIRE
+    await ctx.api.sip.create_sip_participant(request)
+
+
 @server.rtc_session()
 async def entrypoint(ctx: JobContext) -> None:
+    if uri := ctx.job.room.metadata:
+        await ctx.connect()
+        await dial(ctx, uri)
     session: AgentSession = AgentSession(
         llm=openai.realtime.RealtimeModel.with_azure(
             azure_deployment=os.environ["AZURE_OPENAI_DEPLOYMENT"], voice="alloy"
@@ -104,8 +126,16 @@ async def setup() -> None:
         await lk.sip.create_dispatch_rule(api.CreateSIPDispatchRuleRequest(rule=rule))
 
 
+async def call(uri: str) -> None:
+    async with api.LiveKitAPI() as lk:
+        name = f"outbound-{secrets.token_hex(4)}"
+        await lk.room.create_room(api.CreateRoomRequest(name=name, metadata=uri))
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["setup"]:
         asyncio.run(setup())
+    elif sys.argv[1:2] == ["call"]:
+        asyncio.run(call(sys.argv[2]))
     else:
         cli.run_app(server)

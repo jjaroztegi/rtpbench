@@ -14,7 +14,8 @@ services:
     networks: [agentnet, egress]
     volumes: ["livekit-sip:/sip"]
     # upstream's SIP config, except the address in the SDP: the one facing the caller (the
-    # router's side), not one found by STUN (use_external_ip: true there)
+    # router's side), not one found by STUN (use_external_ip: true there), and requests to
+    # private addresses such as the caller's allowed (versions after the pinned refuse them)
     command:
       - sh
       - -c
@@ -23,7 +24,8 @@ services:
         u.connect((s.gethostbyname("router"), 9)); ip = u.getsockname()[0];
         open("/sip/config.yaml", "w").write("api_key: devkey\napi_secret: secret\n"
         "ws_url: ws://localhost:7880\nredis:\n  address: localhost:6379\nsip_port: 5060\n"
-        "rtp_port: 10000-20000\nnat_1_to_1_ip: " + ip + "\nlogging:\n  level: debug\n")'
+        "rtp_port: 10000-20000\nnat_1_to_1_ip: " + ip + "\n"
+        "allow_private_destinations: true\nlogging:\n  level: debug\n")'
         && exec sleep infinity
     healthcheck:
       test: test -e /sip/config.yaml

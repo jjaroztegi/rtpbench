@@ -50,6 +50,18 @@ What `targets/ava` changes from AVA's golden configuration, and why:
 - The rest is as shipped, including the hang-up of a caller silent for about 50 s (AVA's
   `no_input`).
 
+### Calls the agent places
+
+```sh
+uv run --extra vad rtpbench target livekit --mock --outbound --srtp
+```
+
+With `--outbound`, `livekit`'s agent calls rtpbench, for the
+[cases that run this way](cases.md#when-the-agent-places-the-call): for each, the worker gets a
+room of its own and calls from it with `CreateSIPParticipant`, requiring encrypted media with
+`--srtp`. For another target, `OUTBOUND_TARGETS` in [`bench.py`](../src/rtpbench/bench.py) holds
+the command that has its agent call a URI.
+
 ### Built from a checkout
 
 ```sh
