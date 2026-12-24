@@ -1,6 +1,6 @@
 import pytest
 
-from rtpbench import rtp, srtp
+from rtpbench import rtp, sip, srtp
 
 
 def test_rfc3711_key_derivation() -> None:
@@ -85,7 +85,8 @@ def test_a_new_key_keeps_the_rollover_counter() -> None:
     assert all(rx.open(sent(old, i)) for i in range(4))  # crosses the wrap: ROC 1
     rekeyed = srtp.Context(suite, new, rx.state)
     assert rekeyed.open(sent(new, 4)) is not None
-    ring = srtp.Keyring([(suite, old), (suite, new)])
+    ring = srtp.Keyring()
+    for key in (old, new):
+        ring.give(sip.parse_sdp(sip.sdp("x", 1, [0], crypto=[srtp.line(1, suite, key)])))
     assert all(ring.open(sent(old, i)) for i in range(4))
     assert ring.open(sent(new, 4)) is not None
-    assert ring.failed == 0

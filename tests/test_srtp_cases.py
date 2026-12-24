@@ -1,0 +1,378 @@
+"""What the SRTP codec-change cases judge, from packets built here: which key, suite and rollover
+counter each side used, and what a packet that proves nothing does to the verdict."""
+
+import array
+import socket
+import wave
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from rtpbench import ROOT, analyze, cases, g711, pcap, rtp, sip, srtp
+from rtpbench.caller import Session
+from rtpbench.cases import Result, Wire
+
+S, T = list(srtp.SUITES)[:2]
+MS = 1_000_000
+CHANGE = 50  # packets each side sends before the 2xx to the re-INVITE, at 1 s
+with wave.open(str(ROOT / "corpus" / "human-en-dr-0.wav")) as f:
+    SPEECH = g711.encode(g711.PCMA, list(array.array("h", f.readframes(8000))))
+
+
+def body(pt: int, key: bytes, suite: str = S, tag: int = 1, port: int = 4000) -> bytes:
+    return sip.sdp("10.0.0.1", port, [pt], crypto=[srtp.line(tag, suite, key)])
+
+
+@dataclass(frozen=True)
+class Sent:
+    """One packet as its side sends it, tick n of the call."""
+
+    up: bool
+    n: int
+    key: bytes
+    index: int
+    ssrc: int
+    suite: str = S
+    late_ms: int = 0
+    pad: int = 0
+    corrupt: bool = False
+    rtcp: bool = False
+
+    def gram(self) -> pcap.Datagram:
+        start, words = (100, 10) if self.up else (150, 50)  # the question, then the reply
+        pt = g711.PCMU if self.n < CHANGE else g711.PCMA
+        at = self.n - start
+        said = SPEECH[at * 160 : (at + 1) * 160] if 0 <= at < words else b""
+        payload = said or bytes([g711.SILENCE[pt]]) * 160
+        packet = rtp.pack(pt, self.index & 0xFFFF, self.n * 160, self.ssrc, payload)
+        if self.pad:
+            packet = bytes([packet[0] | 0x20]) + packet[1:] + bytes(self.pad - 1)
+            packet += bytes([self.pad])
+        data = srtp.Context(self.suite, self.key).protect(packet, self.index)
+        if self.rtcp:
+            data = data[:1] + bytes([200]) + data[2:]
+        if self.corrupt:
+            data = data[:-1] + bytes([data[-1] ^ 1])
+        ends = ("a", 4000, "b", 1) if self.up else ("b", 1, "a", 4000)
+        return pcap.Datagram((self.n * 20 + self.late_ms) * MS, *ends, data)
+
+
+@dataclass
+class Call:
+    """A call whose codec changes at 1 s: the caller's key goes from A to B, the agent's from C
+    to D; `edit` changes what is sent."""
+
+    a: bytes = field(default_factory=lambda: srtp.master()[S])
+    b: bytes = field(default_factory=lambda: srtp.master()[S])
+    c: bytes = field(default_factory=lambda: srtp.master()[S])
+    d: bytes = field(default_factory=lambda: srtp.master()[S])
+    up0: int = 100
+    down0: int = 100
+    answer: dict[str, Any] = field(default_factory=dict)
+
+    def wire(self, edit: Callable[[Sent], Sent | None] = lambda s: s) -> Wire:
+        first, change = (
+            sip.Message(
+                "INVITE sip:agent@x SIP/2.0",
+                [("Via", f"SIP/2.0/UDP x;branch=z9hG4bK{n}"), ("CSeq", f"{n} INVITE")],
+                sdp,
+            )
+            for n, sdp in ((1, body(0, self.a)), (2, body(8, self.b)))
+        )
+        ok = sip.response(first, 200, "OK", "t", body(0, self.c))
+        taken = sip.response(change, 200, "OK", "t", body(8, self.d, **self.answer))
+        msgs = [(0, True, first), (1, False, ok), (999 * MS, True, change)]
+        msgs.append((1000 * MS - 1, False, taken))
+        sent = []
+        for n in range(200):
+            old = n < CHANGE
+            sent.append(Sent(True, n, self.a if old else self.b, self.up0 + n, 1))
+            sent.append(Sent(False, n, self.c if old else self.d, self.down0 + n, 2))
+        grams = sorted((x.gram() for s in sent if (x := edit(s))), key=lambda g: g.t_ns)
+        rings = srtp.keyrings([(out, m.body) for _, out, m in msgs])
+        cap = analyze.split(grams, ("a", 4000), rings)
+        said = [{"speech": [(100 * 160, 110 * 160)]}]
+        log = {"pt": 8, "ssrc": 1, "srtp": S, "seq0": self.up0 & 0xFFFF, "said": said}
+        return Wire(log, None, msgs, cap.up, cap.down, up_auth=cap.up_auth, down_auth=cap.down_auth)
+
+    def judged(self, edit: Callable[[Sent], Sent | None] = lambda s: s) -> Result:
+        return cases.check_codec_change_key(self.wire(edit))
+
+
+def notes(r: Result) -> list[str]:
+    return [c.name for c in r.checks if not c.ok]
+
+
+def test_both_sides_on_their_new_keys_pass() -> None:
+    r = Call().judged()
+    assert (r.verdict, notes(r)) == ("pass", [])
+
+
+def test_a_caller_still_on_its_old_key_proves_nothing() -> None:
+    """The agent may have heard the question because the key never changed."""
+    call = Call()
+    r = call.judged(lambda s: replace(s, key=call.a) if s.up else s)
+    assert (r.verdict, notes(r)) == (
+        "inconclusive",
+        ["caller's question went out under its accepted key"],
+    )
+
+
+def test_a_caller_packet_that_does_not_authenticate_proves_nothing() -> None:
+    assert Call().judged(lambda s: replace(s, corrupt=s.up and s.n == 95)).verdict == "inconclusive"
+
+
+def test_an_agent_on_its_old_key_fails_even_once_and_padded() -> None:
+    """Padding is read after decrypting: before, its length byte is ciphertext, and a packet
+    whose byte happened to be too large was in no count at all."""
+    call = Call()
+
+    def stale(s: Sent) -> Sent:
+        return s if s.up or s.n != 95 else replace(s, key=call.c, pad=hidden)
+
+    one = Sent(False, 95, call.c, call.down0 + 95, 2)
+    hidden = next(n for n in range(1, 80) if not rtp.parse(replace(one, pad=n).gram().payload))
+    r = call.judged(stale)
+    assert notes(r) == ["agent SRTP opens with the answer's key"]
+    assert r.verdict == "fail"
+
+
+def test_an_agent_packet_that_does_not_authenticate_fails_but_not_its_rtcp() -> None:
+    assert Call().judged(lambda s: replace(s, corrupt=not s.up and s.n == 95)).verdict == "fail"
+    w = Call().wire(lambda s: replace(s, rtcp=not s.up and s.n == 95))
+    assert (cases.check_codec_change_key(w).verdict, w.unopened) == ("pass", 0)
+
+
+def test_authentication_failures_reach_every_cases_verdict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    w = Call().wire(lambda s: replace(s, corrupt=s.n == 3))
+    got = cases.unauthenticated(w)
+    assert [(c.name, c.ok, c.detail) for c in got] == [
+        ("agent SRTP authenticates", False, "1 of 200 packets do not"),
+        ("caller's SRTP authenticates", None, "1 of 200 packets do not"),
+    ]
+    assert cases.unauthenticated(Call().wire()) == []
+    w.log["case"] = "seq-wrap"
+    monkeypatch.setattr(cases, "load", lambda run, profile: w)
+    judged = cases.judge.__wrapped__(Path())
+    assert [c for c in judged.checks if "authenticates" in c.name] == got
+
+
+@pytest.mark.parametrize("answer", [{"tag": 7}, {"suite": T}])
+def test_an_answer_that_takes_no_offered_line_fails(answer: dict[str, Any]) -> None:
+    """RFC 4568 5.1.3: the answer echoes the tag and suite of a line of the offer."""
+    call = Call(answer=answer)
+    if "suite" in answer:
+        call.d = srtp.master()[T]
+    suite = answer.get("suite", S)
+    r = call.judged(lambda s: s if s.up or s.n < CHANGE else replace(s, suite=suite))
+    assert r.verdict == "fail"
+    assert "answer takes an SRTP line of the offer" in notes(r)
+
+
+@pytest.mark.parametrize("ssrc", [2, 3])
+def test_a_late_packet_from_before_the_change_is_not_judged(ssrc: int) -> None:
+    """Its sequence and timestamp, not when it came, say it was sent before; one sent long after
+    the change on the old key is no late packet, though it comes no later."""
+    call = Call()
+
+    def late(s: Sent) -> Sent:
+        if not s.up and s.n >= CHANGE:
+            return replace(s, ssrc=ssrc)
+        return replace(s, late_ms=600) if not s.up and s.n == CHANGE - 1 else s
+
+    assert call.judged(late).verdict == "pass"
+
+    def stale(s: Sent) -> Sent:
+        return s if s.up or not 80 <= s.n < 90 else replace(s, key=call.c)
+
+    assert call.judged(stale).verdict == "fail"
+
+
+@pytest.mark.parametrize(("moved", "verdict"), [(True, "pass"), (False, "fail")])
+def test_a_new_key_at_a_new_address_starts_a_new_rollover_counter(
+    moved: bool, verdict: str
+) -> None:
+    """RFC 4568 7.1.4; at the same address it goes on (RFC 3711 3.3.1)."""
+    call = Call(down0=65536 - 25, answer={"port": 4002} if moved else {})
+    r = call.judged(
+        lambda s: s if s.up or s.n < CHANGE else replace(s, index=(call.down0 + s.n) & 0xFFFF)
+    )
+    assert r.verdict == verdict
+
+
+def wrap_verdicts(w: Wire) -> tuple[str, str]:
+    return cases.check_codec_change_wrap(w).verdict, cases.check_seq_wrap(w).verdict
+
+
+def test_a_wrap_is_a_high_seq_then_a_low_one_of_one_source() -> None:
+    near = 65536 - 25
+    assert wrap_verdicts(Call().wire()) == ("inconclusive", "inconclusive")  # low throughout
+    assert wrap_verdicts(Call(up0=near).wire()) == ("pass", "pass")
+
+    def lossy(s: Sent) -> Sent | None:
+        if s.up and s.n in (24, 25):  # either side of it
+            return None
+        return replace(s, late_ms=80) if s.up and s.n == 23 else s
+
+    assert wrap_verdicts(Call(up0=near).wire(lossy)) == ("pass", "pass")
+
+    def another(s: Sent) -> Sent:  # high on one source, then low on the next: neither wrapped
+        return replace(s, ssrc=1 if s.n >= 25 else 9, index=s.index & 0xFFFF) if s.up else s
+
+    assert wrap_verdicts(Call(up0=near).wire(another)) == ("inconclusive", "inconclusive")
+
+    plain = Call(up0=near).wire(another)
+    del plain.log["srtp"]
+    assert cases.check_seq_wrap(plain).verdict == "inconclusive"
+    plain = Call(up0=near).wire()
+    del plain.log["srtp"]
+    assert cases.check_seq_wrap(plain).verdict == "pass"
+    plain.up = [(t, replace(p, seq=p.seq & 0xFF)) for t, p in plain.up]
+    assert not cases._wrapped(plain, 2000 * MS, "the question").ok
+
+
+def test_a_wrap_not_sent_at_rollover_counter_1_is_not_one() -> None:
+    call = Call(up0=65536 - 25)
+    w = call.wire(lambda s: replace(s, index=s.index & 0xFFFF) if s.up else s)
+    assert "fail" not in wrap_verdicts(w)
+    assert "pass" not in wrap_verdicts(w)
+
+
+@pytest.mark.parametrize("name", ["seq-wrap", "codec-change-wrap"])
+def test_the_wrap_cases_dial_near_the_wrap(name: str) -> None:
+    dialled = []
+
+    def dial(**options: Any) -> Session:
+        dialled.append(options)
+        raise sip.SipError("enough")
+
+    with pytest.raises(sip.SipError):
+        cases.CASES[name].script(dial, 1, {})
+    assert 0 < 65536 - dialled[0]["seq0"] <= 500  # within 10 s
+
+
+@pytest.fixture
+def secure(monkeypatch: pytest.MonkeyPatch) -> tuple[Session, bytes, socket.socket]:
+    """A session on SRTP whose agent is a socket, sending media to it; the agent's key."""
+    monkeypatch.setenv("RTPBENCH_SRTP", S)
+    far = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    far.bind(("127.0.0.1", 0))
+    far.settimeout(2)
+    s = Session(f"sip:agent@127.0.0.1:{far.getsockname()[1]}", (g711.PCMU,))
+    far.recv(65535)  # the INVITE
+    key = srtp.master()[S]
+    s.addr = far.getsockname()
+    s._srtp(sip.parse_sdp(sip.sdp(*s.addr, [0], crypto=[srtp.line(1, S, key)])), answer=True)
+    return s, key, far
+
+
+def answering(s: Session, monkeypatch: pytest.MonkeyPatch, sdp: Callable[[], bytes]) -> None:
+    """The agent takes the next re-INVITE with `sdp`."""
+
+    def send(req: sip.Message) -> None:
+        if req.method == "INVITE":
+            ok = sip.response(req, 200, "OK", "t", sdp())
+            ok.headers.append(("Contact", "<sip:agent@127.0.0.1>"))
+            monkeypatch.setattr(s.dialog, "recv", lambda _: replies.pop() if replies else None)
+            replies.append(ok)
+
+    replies: list[sip.Message] = []
+    monkeypatch.setattr(s.dialog, "send", send)
+
+
+@pytest.mark.parametrize("moves", [True, False])
+def test_media_goes_on_under_the_new_key_to_the_answers_address(
+    moves: bool,
+    secure: tuple[Session, bytes, socket.socket],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The agent's rollover counters start again only if it moved."""
+    s, _, far = secure
+    there = far
+    if moves:
+        there = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        there.bind(("127.0.0.1", 0))
+        there.settimeout(2)
+    theirs = srtp.master()[S]
+    line = [srtp.line(1, S, theirs)]
+    ip, port = there.getsockname()
+    answering(s, monkeypatch, lambda: sip.sdp(ip, port, [8], crypto=line))
+    assert s.tx is not None
+    assert s.rx is not None
+    s.rx.state[7] = (1, 5)
+    old = s.tx.master
+    s.start(lambda n, t: bytes(160), lambda t, p: None)
+    try:
+        far.recv(2048)
+        s.reinvite(pt=g711.PCMA, rekey=True)
+        got = [there.recv(2048) for _ in range(8)]
+    finally:
+        assert s.media is not None
+        for t in s.media:
+            t.stop.set()
+            t.join()
+    assert s.tx.master != old
+    new = srtp.Context(S, s.tx.master)
+    opened = [new.open(data) is not None for data in got]
+    assert opened[-1]
+    assert opened == sorted(opened)  # at the same address, those from before the 2xx come first
+    assert all(opened) or not moves
+    assert (s.rx.master, s.rx.state) == (theirs, {} if moves else {7: (1, 5)})
+
+
+def test_a_packet_built_ahead_goes_out_under_the_key_in_use(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    old, new = (srtp.Context(S, srtp.master()[S]) for _ in range(2))
+    sent: list[bytes] = []
+
+    class Sock:
+        def sendto(self, data: bytes, addr: tuple[str, int]) -> None:
+            sent.append(data)
+            sender.stop.set()
+
+    class Clock:
+        def sleep_until(self, t: int) -> None:
+            sender.srtp = new  # the 2xx comes while the packet waits for its tick
+
+    sender = rtp.Sender(
+        Sock(),  # type: ignore[arg-type]
+        ("x", 1),
+        0,
+        lambda n, t: bytes(160),
+        0,
+        5,
+        7,
+        clock=Clock(),  # type: ignore[arg-type]
+        srtp=old,
+    )
+    sender.run()
+    assert new.open(sent[0]) is not None
+
+
+@pytest.mark.parametrize("line", ["7 " + S, "1 " + T])
+def test_the_caller_refuses_an_answer_to_no_offered_line_without_its_key(
+    line: str, secure: tuple[Session, bytes, socket.socket]
+) -> None:
+    s, _, _ = secure
+    tag, suite = line.split()
+    key = srtp.master()[suite]
+    value = srtp.line(int(tag), suite, key)
+    with pytest.raises(sip.SipError) as e:
+        s._srtp(sip.parse_sdp(sip.sdp("127.0.0.1", 9, [0], crypto=[value])), answer=True)
+    assert value.split("inline:")[1] not in str(e.value)
+    assert line in str(e.value)
+
+
+def test_no_key_in_the_error_for_a_line_that_cannot_be_used() -> None:
+    key = srtp.master()[S]
+    lines = [srtp.line(1, S, key), srtp.line(1, "F8", key), srtp.line(1, S, b"x")]
+    for value in (lines[0] + "|2^31|1:4", *lines[1:]):
+        with pytest.raises(ValueError, match="a=crypto") as e:
+            srtp.parse(value)
+        assert value.split("inline:")[1].split("|")[0] not in str(e.value)

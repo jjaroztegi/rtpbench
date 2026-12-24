@@ -703,7 +703,9 @@ def test_srtp_after_a_codec_change_opens_with_the_answers_key() -> None:
         rings = srtp.keyrings([(sent, m.body) for _, sent, m in msgs])
         cap = analyze.split(grams, ("a", 4000), rings)
         log = {"pt": g711.PCMA, "ssrc": 0, "srtp": suite}
-        r = cases.check_codec_change(Wire(log, None, msgs, cap.up, cap.down, keys=cap.keys))
+        r = cases.check_codec_change(
+            Wire(log, None, msgs, cap.up, cap.down, down_auth=cap.down_auth)
+        )
         return next(c.ok for c in r.checks if c.name == "agent SRTP opens with the answer's key")
 
     assert judged(new, 0)
@@ -726,6 +728,8 @@ def test_a_new_srtp_key_is_kept_only_if_the_agent_takes_it(
 
     def request(method: str, body: bytes, headers: object = None) -> sip.Message:
         offered.append(srtp.parse(sip.parse_sdp(body).crypto[0])[2])
+        if status == 200:
+            s._srtp(sip.parse_sdp(answer), answer=True)
         return sip.Message(f"SIP/2.0 {status} X")
 
     monkeypatch.setattr(s, "request", request)
@@ -759,10 +763,10 @@ def test_srtp_after_a_codec_change_on_a_new_source_of_60_ms_packets() -> None:
     rings = srtp.keyrings(msgs)
     assert rings is not None
     cap = analyze.split(grams, ("a", 4000), rings)
-    assert (len(cap.down), rings[1].failed) == (len(grams), 0)
-    assert [key for _, key in cap.keys] == [old] * 49 + [new, old] + [new] * 20
+    assert len(cap.down) == len(grams)
+    assert [a.key and a.key[1] for a in cap.down_auth] == [old] * 49 + [new, old] + [new] * 20
     assert sorted(analyze.unwrap(cap.down)) == list(range(len(grams)))
-    audio = Wire({"pt": g711.PCMA}, None, [], [], cap.down, keys=cap.keys).audio
+    audio = Wire({"pt": g711.PCMA}, None, [], [], cap.down).audio
     assert audio is not None
     assert len(audio.pcm) == sum(sizes)
     assert audio.time(480 * 20 + 86, later=False) == (1000 + 60 * 20) * ms + 86 * analyze.S

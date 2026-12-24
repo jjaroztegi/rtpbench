@@ -31,6 +31,15 @@ def pack(pt: int, seq: int, ts: int, ssrc: int, payload: bytes, marker: bool = F
     return _HEADER.pack(0x80, pt | (0x80 if marker else 0), seq, ts, ssrc) + payload
 
 
+def header(data: bytes) -> Packet | None:
+    """The fixed header alone, all of an SRTP packet that can be read before it is opened (its
+    padding length, say, is still encrypted); no payload."""
+    if len(data) < 12 or data[0] >> 6 != 2:
+        return None
+    _, b1, seq, ts, ssrc = _HEADER.unpack_from(data)
+    return Packet(b1 & 0x7F, seq, ts, ssrc, bool(b1 & 0x80), b"")
+
+
 def parse(data: bytes) -> Packet | None:
     if len(data) < 12 or data[0] >> 6 != 2:
         return None
@@ -102,15 +111,17 @@ class Sender(threading.Thread):
         while not self.stop.is_set():
             tick = self.start_ns + n * PTIME_NS
             out = self.source(n, tick)
-            # SRTP is protected before the tick, so encrypting does not delay the send; a switch
-            # set meanwhile (from another thread) has it packed again
-            early = None
+            # SRTP is protected before the tick, so encrypting does not delay the send; a switch,
+            # key or payload type set meanwhile (from another thread) has it packed again
+            early, made = None, (self.srtp, self.pt)
             if self.srtp and out is not None and self.new is None:
                 early = self._packet(out, n, sent, paused)
             self.clock.sleep_until(tick)
             if self.new is not None:
                 (self.ssrc, self.seq0, ts), self.new = self.new, None
                 self.ts0, sent, paused, self.switched = ts - n * FRAME, 0, True, n
+                early = None
+            if made != (self.srtp, self.pt):
                 early = None
             if out is not None:
                 data = early or self._packet(out, n, sent, paused)

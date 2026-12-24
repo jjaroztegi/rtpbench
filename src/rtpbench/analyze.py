@@ -48,12 +48,23 @@ S = rtp.SAMPLE_NS
 Timed = list[tuple[int, rtp.Packet]]
 
 
+@dataclass(frozen=True, slots=True)
+class Auth:
+    """What opened a captured SRTP packet."""
+
+    t: int  # capture time
+    head: rtp.Packet  # its header, authentic only if it opened
+    key: tuple[str, bytes] | None  # the suite and master key that opened it, if any did
+    index: int  # its rollover counter and seq; -1 if none did
+
+
 @dataclass
 class Capture:
     up: Timed  # caller -> agent
     down: Timed  # agent -> caller
-    # SRTP: when each of the agent's packets came and the master key that opened it, if one did
-    keys: list[tuple[int, bytes | None]] = field(default_factory=list)
+    # SRTP: every packet of each, opened or not
+    up_auth: list[Auth] = field(default_factory=list)
+    down_auth: list[Auth] = field(default_factory=list)
 
 
 def load(path: Path, port: int | None = None) -> Capture:
@@ -72,7 +83,7 @@ def load(path: Path, port: int | None = None) -> Capture:
         me = (sdp.ip, sdp.port)
     cap = split(grams, me, rings, port is not None)
     up, down = ([x for x in s if x[1].pt in g711.NAMES] for s in (cap.up, cap.down))
-    return Capture(up, down, cap.keys)
+    return Capture(up, down, cap.up_auth, cap.down_auth)
 
 
 def split(
@@ -85,21 +96,27 @@ def split(
     there, as up and down; it is the caller, or the agent if not `caller`. Both ends may use one
     port number, so the address, not the port, says which way a packet went. SRTP opens with
     `rings` (the caller's packets', the agent's)."""
-    up: Timed = []
-    down: Timed = []
-    keys: list[tuple[int, bytes | None]] = []
+    cap = Capture([], [])
     for g in grams:
         sent = (g.src, g.sport) == me
         if g.tcp or not (sent or (g.dst, g.dport) == me):
             continue
         from_caller = sent == caller
-        data = rings[not from_caller].open(g.payload) if rings else g.payload
-        head = rtp.parse(g.payload) if rings and not from_caller else None
-        if rings and head and not 64 <= head.pt <= 95:  # RTCP on the RTP port (RFC 5761 4)
-            keys.append((g.t_ns, rings[1].key))
-        if data is not None and (p := rtp.parse(data)) is not None:
-            (up if from_caller else down).append((g.t_ns, p))
-    return Capture(up, down, keys)
+        data = g.payload
+        if rings:
+            head = rtp.header(data)
+            if head is None or (head.marker and 64 <= head.pt <= 95):
+                continue  # not RTP, or RTCP on the RTP port (RFC 5761 4)
+            got = rings[not from_caller].open(data)
+            key, index = ((got[1].suite, got[1].master), got[2]) if got else (None, -1)
+            auth = cap.up_auth if from_caller else cap.down_auth
+            auth.append(Auth(g.t_ns, head, key, index))
+            if got is None:
+                continue
+            data = got[0]
+        if (p := rtp.parse(data)) is not None:
+            (cap.up if from_caller else cap.down).append((g.t_ns, p))
+    return cap
 
 
 def signed(diff: int, bits: int) -> int:

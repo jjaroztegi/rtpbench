@@ -4,7 +4,9 @@ in the captured SDP. AES counter mode with HMAC-SHA1, and AES-GCM (RFC 7714); no
 session parameters, key derivation rate 0."""
 
 import base64
+import contextlib
 import hmac
+import re
 import secrets
 import struct
 from dataclasses import dataclass
@@ -96,6 +98,11 @@ class Context:
 
     def open(self, data: bytes) -> bytes | None:
         """The RTP packet in `data` (SRTP), or None if it does not authenticate."""
+        got = self.authenticate(data)
+        return got and got[0]
+
+    def authenticate(self, data: bytes) -> tuple[bytes, int] | None:
+        """As `open`, with the packet's index: rollover counter and seq."""
         if len(data) < 12 + self.spec.tag or len(data) < _header(data) + self.spec.tag:
             return None
         n = _header(data)
@@ -123,7 +130,7 @@ class Context:
         elif v == roc and seq > high:
             high = seq
         self.state[ssrc] = (roc, high)
-        return data[:n] + body
+        return data[:n] + body, index
 
 
 def master() -> dict[str, bytes]:
@@ -136,57 +143,77 @@ def line(tag: int, suite: str, key: bytes) -> str:
     return f"{tag} {suite} inline:{base64.b64encode(key).decode()}"
 
 
+def keyless(value: str) -> str:
+    """An `a=crypto` value up to its key, for errors and logs."""
+    return re.split("inline:", value, maxsplit=1, flags=re.IGNORECASE)[0].strip()
+
+
 def parse(value: str) -> tuple[int, str, bytes]:
     """Tag, suite and master key and salt of an `a=crypto` value; ValueError if this cannot
     use it (an unknown suite, MKI, session parameters, a key of the wrong length)."""
+    name = f"a=crypto:{keyless(value)}"
     fields = value.split()
     if len(fields) != 3 or not fields[0].isdigit() or fields[1] not in SUITES:
-        raise ValueError(
-            f"a=crypto:{value}: not supported (one known suite, no session parameters)"
-        )
+        raise ValueError(f"{name}: not supported (one known suite, no session parameters)")
     params = fields[2].removeprefix("inline:").split("|")
     if not fields[2].startswith("inline:") or len(params) > 2 or ":" in params[-1]:
-        raise ValueError(f"a=crypto:{value}: not supported (one inline key, no MKI)")
+        raise ValueError(f"{name}: not supported (one inline key, no MKI)")
     key = base64.b64decode(params[0] + "=" * (-len(params[0]) % 4))
     if len(key) != KEY + SUITES[fields[1]].salt:
-        raise ValueError(f"a=crypto:{value}: the key and salt are {len(key)} bytes")
+        raise ValueError(f"{name}: the key and salt are {len(key)} bytes")
     return int(fields[0]), fields[1], key
+
+
+def usable(sdp: sip.Sdp) -> list[tuple[int, str, bytes]]:
+    """The `a=crypto` lines of an SDP that `parse` takes."""
+    out = []
+    for value in sdp.crypto:
+        with contextlib.suppress(ValueError):
+            out.append(parse(value))
+    return out
+
+
+def moved(sdp: sip.Sdp, address: tuple[str, int]) -> bool:
+    """Whether an SDP takes its side's media from `address` to another (0.0.0.0 holds it, port 0
+    ends it). The new key it then brings starts a crypto context of its own, its rollover
+    counter at 0; at the same address the counter goes on (RFC 4568 7.1.4, RFC 3711 3.3.1)."""
+    return bool(sdp.port) and sdp.ip != "0.0.0.0" and (sdp.ip, sdp.port) != address
 
 
 class Keyring:
     """Opens the packets of one direction of a captured call with any of the keys its side gave
     in the SDP: the one that authenticates a packet's SSRC stays with it until one fails. The
-    keys share one rollover counter per SSRC, as the side's successive keys do."""
+    keys given at one address share a rollover counter per SSRC, as successive keys do."""
 
-    def __init__(self, keys: list[tuple[str, bytes]]) -> None:
-        state: dict[int, tuple[int, int]] = {}
-        self.contexts = [Context(s, k, state) for s, k in dict.fromkeys(keys)]
+    def __init__(self) -> None:
+        self.contexts: dict[tuple[str, bytes], Context] = {}
+        self.address = ("", 0)
+        self.state: dict[int, tuple[int, int]] = {}
         self.bound: dict[int, Context] = {}
-        self.failed = 0  # packets that no key opened
-        self.key: bytes | None = None  # the master key that opened the last packet, if one did
 
-    def open(self, data: bytes) -> bytes | None:
+    def give(self, sdp: sip.Sdp) -> None:
+        """Take the keys of the side's next SDP."""
+        if moved(sdp, self.address):
+            self.address, self.state = (sdp.ip, sdp.port), {}
+        for _, suite, key in usable(sdp):
+            self.contexts.setdefault((suite, key), Context(suite, key, self.state))
+
+    def open(self, data: bytes) -> tuple[bytes, Context, int] | None:
+        """The RTP packet in `data`, what opened it and its index; None if no key does."""
         ssrc = struct.unpack_from("!I", data, 8)[0] if len(data) >= 12 else 0
         first = [self.bound[ssrc]] if ssrc in self.bound else []
-        for ctx in [*first, *(c for c in self.contexts if c not in first)]:
-            if (plain := ctx.open(data)) is not None:
-                self.bound[ssrc], self.key = ctx, ctx.master
-                return plain
-        self.failed, self.key = self.failed + 1, None
+        for ctx in [*first, *(c for c in self.contexts.values() if c not in first)]:
+            if (got := ctx.authenticate(data)) is not None:
+                self.bound[ssrc] = ctx
+                return got[0], ctx, got[1]
         return None
 
 
 def keyrings(msgs: list[tuple[bool, bytes]]) -> tuple[Keyring, Keyring] | None:
     """Keyrings for the caller's packets and the agent's, from the bodies of the SIP messages
     of a call (whether the caller sent it, body); None if none offered SRTP."""
-    keys: dict[bool, list[tuple[str, bytes]]] = {True: [], False: []}
+    caller, agent = Keyring(), Keyring()
     for from_caller, body in msgs:
-        for value in sip.parse_sdp(body).crypto if body else []:
-            try:
-                _, suite, key = parse(value)
-            except ValueError:
-                continue
-            keys[from_caller].append((suite, key))
-    if not keys[True] and not keys[False]:
-        return None
-    return Keyring(keys[True]), Keyring(keys[False])
+        if body:
+            (caller if from_caller else agent).give(sip.parse_sdp(body))
+    return (caller, agent) if caller.contexts or agent.contexts else None

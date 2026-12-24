@@ -223,11 +223,11 @@ the summary counts.
 `--srtp` offers SRTP keyed in the SDP (SDES, RFC 4568: `RTP/SAVP` with an `a=crypto` line per
 suite): AES_CM_128_HMAC_SHA1_80, AES_CM_128_HMAC_SHA1_32 and AEAD_AES_128_GCM (RFC 7714), in that
 order; `--srtp SUITE,...` offers those instead. That is what trunks and hosted agents use, OpenAI's
-among them; DTLS-SRTP (WebRTC's keying) is not supported. An answer without SRTP, or with an MKI
-or session parameters, ends the call. The keys travel in the SDP, so judging reads them from the
+among them; DTLS-SRTP (WebRTC's keying) is not supported. An answer without SRTP, with a tag and
+suite the offer did not pair, or with an MKI or session parameters, ends the call. The keys travel in the SDP, so judging reads them from the
 captured SIP and opens each side's packets with that side's key, its rollover counter guessed
-per SSRC (RFC 3711 3.3.1); packets that none authenticates are left out, and the summary counts
-them. Over plain SIP the keys are in the capture in the clear, and with TLS anyone with
+per SSRC (RFC 3711 3.3.1); packets that none authenticates are left out of the audio, count
+against the [verdict](cases.md), and the summary gives their number. Over plain SIP the keys are in the capture in the clear, and with TLS anyone with
 `keys.log` reads them: they protect only that test call. `conditions.json` records the suites
 offered (`srtp`); each call's `caller.json`, the one taken. Of the bundled targets only `livekit`
 takes SRTP from the caller itself (its trunk then allows media encryption, which LiveKit has off

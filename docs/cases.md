@@ -62,7 +62,15 @@ An SRTP packet is authenticated with a rollover counter, how often the sequence 
 wrapped, that no packet carries: each side counts for itself. An agent that sets its SRTP session
 up afresh for a new codec starts the caller's counter at 0 again, and after a wrap hears nothing
 more: the caller's SSRC and key stay, and even a new key does not reset the counter (RFC 3711
-3.3.1). `codec-change-wrap` finds it; `seq-wrap` shows that the wrap alone is not what fails.
+3.3.1). `codec-change-wrap` finds it; `seq-wrap` shows that the wrap alone is not what fails. Only
+a side that moves its media to another address or port starts at 0, with the new key it must then
+give (RFC 4568 7.1.4).
+
+Over SRTP the captured packets must also show that the case tested what it says. The answer to a
+codec change takes the tag and suite of a line of the offer (RFC 4568 5.1.3), or the case fails. A
+wrap counts once the caller's packets open at rollover counter 1, and a new key once its question
+opens with it; otherwise the case is inconclusive. In every case, a packet that none of its side's
+keys opens is a failure if it is the agent's, and leaves the case inconclusive if the caller's.
 
 An agent may send RTP only while it speaks (silence suppression, RFC 3551 4.1). When it sent
 nothing for a second before a hold or a refresh, its silence afterwards is not the request's
