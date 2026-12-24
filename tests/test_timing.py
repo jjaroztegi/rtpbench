@@ -135,6 +135,30 @@ def test_speech_after_a_pause_starts_at_its_first_packet() -> None:
     assert len(analyze.stream(down, PT, "rtp").detect(detect.gate)) == 1  # no pause by its clock
 
 
+@pytest.mark.parametrize("seq", [1040, 9_000, 40_000, 65_500])
+def test_a_new_source_goes_on_after_the_one_before(seq: int) -> None:
+    """An agent that starts a new RTP source mid-call (SSRC, seq and timestamps of its own):
+    speech at 1 s, then at 6 s on the new source, wherever its seq falls."""
+
+    def source(at_s: int, seq0: int, ssrc: int) -> Timed:
+        pcm = [0] * 8000 + voice(0.5, 210) + [0] * 28_000
+        return [
+            (t, Packet(PT, (seq0 + p.seq) & 0xFFFF, p.ts, ssrc, False, p.payload))
+            for t, p in stream(pcm, at_s * 1_000_000_000)
+        ]
+
+    old, new = source(0, 1000, 1), source(5, seq, 2)
+    # the old source's last packet comes late, after the new one's first two, themselves swapped
+    old[-1] = (new[1][0] + 1_000_000, old[-1][1])
+    new[0], new[1] = (new[1][0], new[0][1]), (new[0][0], new[1][1])
+    down = sorted(old + new, key=lambda x: x[0])
+    st = analyze.stream(down, PT)
+    onsets = [st.time(a, True) for a, _ in st.detect(detect.gate)]
+    assert [round((t or 0) / 1e9, 1) for t in onsets] == [1.0, 6.0]
+    assert [p for _, p in analyze.by_seq(down)] == [p for _, p in old + new]
+    assert stream_stats(down) == {"received": len(down), "expected": len(down), "reordered": 2}
+
+
 def test_onset_in_the_last_half_sample_goes_to_the_next_packet() -> None:
     r = Responder(PT, seq0=10, delays=[0.5])
     r.pending = {"turn": 0, "target_ns": 5 * PTIME_NS + FRAME * SAMPLE_NS - 30_000}

@@ -103,13 +103,26 @@ def signed(diff: int, bits: int) -> int:
 
 def unwrap(packets: Timed) -> list[int]:
     """Each packet's seq relative to the first to arrive, unwrapped in arrival order (negative
-    for packets the first one overtook)."""
-    ext, last, out = 0, packets[0][1].seq if packets else 0, []
-    for _, p in packets:
-        ext += signed(p.seq - last, 16)
-        last = p.seq
-        out.append(ext)
-    return out
+    for packets the first one overtook). A new source (SSRC) numbers its packets from a seq of
+    its own (RFC 3550 5.1), so it goes on right after the one before it; the old one's packets
+    that arrive late, within PAUSE_NS of its last, stay with it."""
+    spans: list[list[int]] = []  # per source in turn, its lowest and highest seq from its first
+    latest: dict[int, tuple[int, int, int, int]] = {}  # SSRC: its span, last seq, that seq
+    placed = []  # from its first, and arrival
+    for t, p in packets:
+        k, last, ext, seen = latest.get(p.ssrc, (-1, 0, 0, 0))
+        if k >= 0 and (k == len(spans) - 1 or t - seen < PAUSE_NS):
+            ext += signed(p.seq - last, 16)
+        else:
+            k, ext = len(spans), 0
+            spans.append([0, 0])
+        latest[p.ssrc] = k, p.seq, ext, t
+        spans[k] = [min(spans[k][0], ext), max(spans[k][1], ext)]
+        placed.append((k, ext))
+    base = [0]
+    for (_, hi), (lo, _) in itertools.pairwise(spans):
+        base.append(base[-1] + hi + 1 - lo)
+    return [base[k] + ext for k, ext in placed]
 
 
 def by_seq(packets: Timed) -> Timed:
