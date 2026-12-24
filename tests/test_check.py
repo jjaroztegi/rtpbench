@@ -1,10 +1,12 @@
 import json
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from rtpbench import check, cli
+from rtpbench import bargein, caller, check, cli, g711
+from rtpbench.rtp import FRAME, PTIME_NS, Packet
 
 PCMU = 0
 
@@ -181,6 +183,82 @@ def test_prompts_never_answered_count_against_barge_in(tmp_path: Path) -> None:
     ]
     assert rows[1][3] == "stopped 2/10, at least 90%"
     assert check._shaped(json.loads(json.dumps(now)))  # as --previous reads it back
+
+
+class HangUp:
+    """A call, as `caller.Session` places it, to an agent that answers the first prompt and stops
+    when interrupted, ignores the second, and answers the third but hangs up at once."""
+
+    def __init__(self, uri: str, codecs: tuple[int, ...]) -> None:
+        self.pt = PCMU
+
+    def answer(self) -> None:
+        pass
+
+    def meta(self, seed: int, remote_bye: bool) -> dict[str, Any]:
+        return {"pt": self.pt, "seed": seed, "remote_bye": remote_bye}
+
+    def run(
+        self,
+        source: Any,
+        sink: Callable[[int, Packet], None],
+        until: Callable[[int], bool],
+    ) -> bool:
+        conv = source.__self__  # the script, which knows when it waits for a reply
+        tone = g711.encode(self.pt, [8000, -8000] * (FRAME // 2))
+        silence = bytes([g711.SILENCE[self.pt]]) * FRAME
+        n = 0
+        while not until(n * PTIME_NS):
+            source(n, n * PTIME_NS)
+            turn = len(conv.turns)
+            if turn == 3 and conv.state == "barge":  # it has heard the reply start
+                return True
+            talks = conv.state in ("reply", "barge") and turn != 2
+            sink(n * PTIME_NS, Packet(self.pt, n & 0xFFFF, 0, 1, False, tone if talks else silence))
+            n += 1
+        return False
+
+
+def test_prompts_a_hang_up_left_unreached_count_apart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Of 10 turns, the agent stops for one, ignores one, and ends the call in the third, before
+    the interjection: 8 never reached."""
+    monkeypatch.setattr(caller, "Session", HangUp)
+    log = caller.converse("sip:agent@host", turns=10)
+    assert log["remote_bye"]
+    assert len(log["turns"]) == 3
+    kinds = [step["kind"] for step in bargein.plan(1, 10)]
+    d = _run(tmp_path / "d", {}, stops=[[(kinds[0], 200.0)]])
+    run = d / "clean/01/barge-in"
+    (run / "caller.json").write_text(json.dumps(log))
+    assert [n.total() for n in bargein.missed(run)] == [1, 8]
+    now = check.measure(d)
+    rows, ok = check.evaluate(
+        now, {"barge-in": {"clean": {k: {"stopped": 0} for k in bargein.KINDS}}}
+    )
+    assert ok
+    said = {k: kinds.count(k) for k in bargein.KINDS}
+    for k in bargein.KINDS:
+        mine = [r[3] for r in rows if r[1] == f"barge-in {k}"]
+        late, silent = kinds[2:].count(k), kinds[1:2].count(k)
+        assert any(r.startswith(f"{late} turn(s) never reached") for r in mine) == bool(late)
+        assert any(r.startswith(f"{silent} prompt(s) the agent never") for r in mine) == bool(
+            silent
+        )
+        assert f"stopped {int(k == kinds[0])}/{said[k]}, at least 0%" in mine
+    limits = {"barge-in": {"clean": {kinds[0]: {"p95": 600}}}}
+    assert not check.evaluate(now, limits)[1]  # later than any limit
+    assert check._shaped(json.loads(json.dumps(now)))
+
+
+def test_an_interjection_cut_off_before_its_first_sound(tmp_path: Path) -> None:
+    """The agent hangs up as it starts, so its turn has no onset: not stopped for."""
+    d = _run(tmp_path / "d", {}, stops=[[("cough", 200.0)]])
+    with (d / "clean/01/barge-in/turns.jsonl").open("a") as f:
+        f.write(json.dumps({"kind": "cough", "measured_ms": {"wire/gate": None}}) + "\n")
+    rows, _ = check.evaluate(check.measure(d), {"barge-in": {"clean": {"cough": {"stopped": 1}}}})
+    assert rows[0][3] == "stopped 1/2, at least 100%"
 
 
 def test_turns_across_a_clock_step_are_left_out(tmp_path: Path) -> None:

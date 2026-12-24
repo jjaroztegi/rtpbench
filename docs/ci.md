@@ -40,10 +40,10 @@ a typo cannot turn a limit off.
 - A limit holds unless even the lowest true value the [error bar](calibration.md#error-bars)
   allows is over it: the detector's bias never fails a build. A turn the agent never answered
   counts as later than any limit; so does the stop of an interjection the caller could not make
-  because the agent never answered its prompt, which also counts as not stopped for. A limit on
-  a call that did not complete fails. A limit on a call the run did not request (left out of
-  `--only`, or a profile not run) is noted and not judged, so one policy serves split runs, such
-  as cases nightly and latency on each deploy.
+  because the agent never answered its prompt or had hung up, which also counts as not stopped
+  for; a note gives the number of each. A limit on a call that did not complete fails. A limit on
+  a call the run did not request (left out of `--only`, or a profile not run) is noted and not
+  judged, so one policy serves split runs, such as cases nightly and latency on each deploy.
   Turns timed across a [wall-clock step](calibration.md#clock-steps-and-rate) are left out.
 - A regression fails when the change in median from `--previous` is over the tolerance across
   its whole 95% interval (resampling calls, then the turns within them). The error bars are the
