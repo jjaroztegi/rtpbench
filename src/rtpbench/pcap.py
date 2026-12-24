@@ -1,9 +1,9 @@
-"""Classic pcap reader (as written by tcpdump -w): IPv4 UDP datagrams and TCP segments with
-data, with ns timestamps."""
+"""Classic pcap reader (as written by tcpdump -w): IPv4 UDP datagrams and TCP segments that
+open a stream or carry data, with ns timestamps."""
 
 import socket
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 _MAGIC = {
@@ -25,6 +25,8 @@ class Datagram:
     payload: bytes
     tcp: bool = False
     seq: int = 0  # TCP sequence number of the payload's first byte
+    syn: bool = False  # opens its TCP stream, at `seq`
+    conn: int = 0  # which TCP connection between its ports: they may be used again
 
 
 def _ip_offset(link: int, frame: bytes) -> int | None:
@@ -42,8 +44,8 @@ def _ip_offset(link: int, frame: bytes) -> int | None:
 
 
 def read(path: Path, partial: bool = False) -> list[Datagram]:
-    """Its TCP segments that carry data and its UDP datagrams; with `partial`, also a datagram
-    the snaplen cut short, with what the capture kept of it."""
+    """Its TCP segments that open a stream or carry data and its UDP datagrams; with `partial`,
+    also a datagram the snaplen cut short, with what the capture kept of it."""
     data = path.read_bytes()
     if len(data) < 24 or data[:4] not in _MAGIC:
         raise ValueError(f"{path}: not a classic pcap file")
@@ -69,14 +71,16 @@ def read(path: Path, partial: bool = False) -> list[Datagram]:
             socket.inet_ntoa(frame[ip + 16 : ip + 20]),
         )
         l4 = ip + 4 * (frame[ip] & 0x0F)
-        if frame[ip + 9] == 6:  # TCP: segments that carry data
+        if frame[ip + 9] == 6:
             end = ip + struct.unpack_from("!H", frame, ip + 2)[0]
             if len(frame) < l4 + 20 or len(frame) < end:
                 continue
             sport, dport, seq = struct.unpack_from("!HHI", frame, l4)
             body = frame[l4 + 4 * (frame[l4 + 12] >> 4) : end]
-            if body:
-                out.append(Datagram(t, src, sport, dst, dport, body, True, seq))
+            syn = bool(frame[l4 + 13] & 0x02)  # it takes a sequence number itself
+            if body or syn:
+                seq = (seq + syn) & 0xFFFFFFFF
+                out.append(Datagram(t, src, sport, dst, dport, body, True, seq, syn))
             continue
         if len(frame) < l4 + 8:
             continue
@@ -88,19 +92,61 @@ def read(path: Path, partial: bool = False) -> list[Datagram]:
 
 
 def streams(grams: list[Datagram]) -> list[Datagram]:
-    """The TCP segments of `grams` that add bytes to their flow's stream, in capture order,
-    each cut to the bytes it adds (a retransmission adds none)."""
+    """The data of each TCP flow in `grams` in the order of its stream, in pieces, each at the
+    capture time from which it could be read: its segment's, or that of the segment that filled
+    the gap before it. A retransmission adds none. Bytes the capture never saw are skipped. Both
+    directions of a connection have the same `conn`."""
     out: list[Datagram] = []
-    nxt: dict[tuple[str, int, str, int], int] = {}  # next sequence number per flow
+    flows: dict[tuple[str, int, str, int], _Flow] = {}
     for g in grams:
         if not g.tcp:
             continue
-        flow = (g.src, g.sport, g.dst, g.dport)
-        seen = (nxt.get(flow, g.seq) - g.seq) & 0xFFFFFFFF
-        if seen >= 1 << 31:  # a gap: bytes lost before the capture saw them
-            seen = 0
-        if seen >= len(g.payload):
-            continue
-        nxt[flow] = (g.seq + len(g.payload)) & 0xFFFFFFFF
-        out.append(Datagram(g.t_ns, *flow, g.payload[seen:], True, g.seq + seen))
-    return out
+        key = (g.src, g.sport, g.dst, g.dport)
+        flow = flows.get(key)
+        if flow is None or (g.syn and g.seq != flow.first):  # a new connection, on the same ports
+            conn = 0
+            if flow:
+                out += flow.rest()
+                conn = flow.conn + 1
+            if back := flows.get((g.dst, g.dport, g.src, g.sport)):
+                conn = max(conn, back.conn)
+            flow = flows[key] = _Flow(conn, g.seq, g.seq)
+        out += flow.add(g)
+    for flow in flows.values():
+        out += flow.rest()
+    return sorted(out, key=lambda g: g.t_ns)
+
+
+@dataclass
+class _Flow:
+    conn: int
+    first: int  # sequence number the stream opened at
+    next: int  # and the one it is read up to
+    held: list[Datagram] = field(default_factory=list)  # segments past a gap
+
+    def add(self, g: Datagram) -> list[Datagram]:
+        """What can be read once `g` is captured."""
+        self.held.append(g)
+        out, t = [], g.t_ns
+        while ready := next((h for h in self.held if self._ahead(h) <= 0), None):
+            self.held.remove(ready)
+            t = max(t, ready.t_ns)
+            if new := ready.payload[-self._ahead(ready) :]:
+                out.append(replace(ready, t_ns=t, payload=new, seq=self.next, conn=self.conn))
+                self.next = (self.next + len(new)) & 0xFFFFFFFF
+        return out
+
+    def rest(self) -> list[Datagram]:
+        """What was held for bytes that never came."""
+        out: list[Datagram] = []
+        while self.held:
+            first = min(self.held, key=self._ahead)
+            self.next = first.seq
+            self.held.remove(first)
+            read = out[-1].t_ns if out else 0
+            out += self.add(replace(first, t_ns=max(first.t_ns, read)))
+        return out
+
+    def _ahead(self, g: Datagram) -> int:
+        """How far past what is read `g` starts; negative when it repeats some of it."""
+        return ((g.seq - self.next + (1 << 31)) & 0xFFFFFFFF) - (1 << 31)

@@ -143,10 +143,12 @@ def test_sender_switch_starts_a_new_source() -> None:
 
 
 def _tcp_pcap(path: Path, segs: list[tuple[int, str, int, str, int, int, bytes]]) -> None:
-    """A nanosecond pcap of raw IPv4/TCP segments (time, src, sport, dst, dport, seq, data)."""
+    """A nanosecond pcap of raw IPv4/TCP segments (time, src, sport, dst, dport, seq, data); one
+    without data is a SYN."""
     data = struct.pack("<IHHiIII", 0xA1B23C4D, 2, 4, 0, 0, 65535, 101)
     for t, src, sport, dst, dport, seq, payload in segs:
-        tcp = struct.pack("!HHIIBBHHH", sport, dport, seq, 0, 5 << 4, 0x18, 65535, 0, 0) + payload
+        flags = 0x18 if payload else 0x02
+        tcp = struct.pack("!HHIIBBHHH", sport, dport, seq, 0, 5 << 4, flags, 65535, 0, 0) + payload
         addrs = [bytes(map(int, a.split("."))) for a in (src, dst)]
         ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(tcp), 0, 0, 64, 6, 0, *addrs)
         data += struct.pack("<IIII", *divmod(t, 1_000_000_000), len(ip + tcp), len(ip + tcp))
@@ -174,6 +176,33 @@ def test_sip_over_tcp_is_framed_from_the_stream(tmp_path: Path) -> None:
         (1_000, "10.0.0.1", len(invite)),
         (4_000, "10.0.0.2", len(trying)),
     ]
+
+
+def test_tcp_segments_out_of_order_are_put_back(tmp_path: Path) -> None:
+    """A segment that overtakes another waits for it, as at the receiver; one the capture never
+    saw does not hold up what follows for ever; a new connection may reuse the ports."""
+    ok, bye, third = (
+        sip.Message(first, [("Call-ID", "x")]).render()
+        for first in ("SIP/2.0 200 OK", "BYE sip:a@b SIP/2.0", "SIP/2.0 202 Accepted")
+    )
+
+    def read(*segs: tuple[int, int, bytes]) -> list[tuple[int, bytes]]:
+        flow = ("10.0.0.2", 5060, "10.0.0.1", 4000)
+        _tcp_pcap(tmp_path / "x.pcap", [(t, *flow, seq, data) for t, seq, data in segs])
+        return [(t, data) for t, _, data in sip.captured(pcap.read(tmp_path / "x.pcap"))]
+
+    start = (1 << 32) - 10  # the sequence numbers wrap on the way
+    syn, at_bye = (0, start - 1, b""), start + len(ok) - (1 << 32)
+    cut = at_bye + 9
+    # the BYE overtakes the 200, whose copy also brings the BYE's first bytes
+    late = (3, start, ok + bye[:9])
+    assert read(syn, (1, cut, bye[9:]), (2, at_bye, bye), late) == [(3, ok), (3, bye)]
+    # the 200 never captured, the BYE split and swapped
+    assert read(syn, (1, cut, bye[9:]), (2, at_bye, bye[:9])) == [(2, bye)]
+    # a second connection on the same ports, its numbers just below the first's
+    again = start - 1000
+    segs = (syn, (1, start, ok), (2, again - 1, b""), (3, again, third))
+    assert read(*segs) == [(1, ok), (3, third)]
 
 
 def test_tcp_transport_frames_and_answers_on_the_same_connection() -> None:
