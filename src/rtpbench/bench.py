@@ -55,6 +55,8 @@ TARGETS = {
 }
 # those that take SRTP from the caller themselves, not only on its leg to the carrier
 SRTP_TARGETS = {"livekit"}
+# those whose agent can place the calls: the compose command that has it call a URI
+OUTBOUND_TARGETS = {"livekit": ("exec", "-T", "agent-worker", "python", "agent.py", "call")}
 # the same variables pointing at the mock engine (mock/compose.yaml), which takes any key
 MOCK = {
     "aivc": {"OPENAI_URL": "ws://realtime:8000/v1/realtime?model=mock", "OPENAI_API_KEY": "mock"},
@@ -898,6 +900,7 @@ def target(
     srtp: list[str] | None = None,
     tls: bool = False,
     source: Path | None = None,
+    outbound: bool = False,
     *,
     progress: Progress,
 ) -> str:
@@ -913,7 +916,8 @@ def target(
     proxy, or transport=tls) it trusts the certificates in `ca`, else the system's; with `srtp`
     the caller offers SRTP with these suites. A compose target takes `tls`, and unless in
     SRTP_TARGETS `srtp`, with `carrier` only, which takes them on the caller's leg, and builds
-    from the git checkout `source` if given."""
+    from the git checkout `source` if given. With `outbound`, for one in OUTBOUND_TARGETS, the
+    agent places the calls."""
     from rtpbench import cases as cs
     from rtpbench import realtime
     from rtpbench.caller import ADVERTISE_PORTS, parse_uri
@@ -981,7 +985,7 @@ def target(
                 where if proxy_tls else None,
             )
             conds |= {"profiles": profiles, "runs": runs, "target": name, "carrier": carrier}
-            conds["mock"] = mock
+            conds |= {"mock": mock, "outbound": outbound}
             sip: tuple[int, ...] = (5060,)  # SIP ports netem lets through
             if is_uri(name) and carrier:  # the carrier calls `name`'s user at its host and port
                 target_ip = _carry(stack, caller_ip, host)
@@ -1018,12 +1022,14 @@ def target(
                 }
             conds["images"] = stack.compose("images")
             conds["builds"] = stack.built
-            transfer = ["--proxy", proxy] if proxy else []
+            options = ["--proxy", proxy] if proxy else []
+            options += ["--outbound"] if outbound else []
+            place = stack.listening(*OUTBOUND_TARGETS[name]) if outbound else progress.turn
             turns = wavs("turn-*.wav")
             latency = ["--turns", str(len(turns)), "--lead", "10", "--gap", "15", "--wav", *turns]
             barge = ["--turns", "10", "--lead", "10", "--barge-in", "--wav", *wavs("prompt-*.wav")]
             calls = {
-                **{c: ["case", c, uri, *transfer, "--lines", *inside(said)] for c in cs.CASES},
+                **{c: ["case", c, uri, *options, "--lines", *inside(said)] for c in cs.CASES},
                 "latency": ["call", uri, *latency],
                 "barge-in": ["call", uri, *barge, "--interrupt", *wavs("interrupt-*.wav")],
             }
@@ -1039,7 +1045,7 @@ def target(
                         (out / rel).mkdir(parents=True, exist_ok=True)
                         try:
                             with stack.tap(rel):
-                                stack.caller(*call, *args, lines=progress.turn)
+                                stack.caller(*call, *args, lines=place)
                         except RuntimeError as e:
                             if tag in cs.CASES:
                                 raise

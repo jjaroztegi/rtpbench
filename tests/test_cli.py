@@ -187,6 +187,10 @@ def test_report_refuses_an_agent_pcap_it_cannot_read(
         ("target livekit --carrier --srtp --only codec-change-key", "not with --carrier"),
         ("cases --outbound --only greeting", "greeting: not with --outbound"),
         ("cases --outbound --carrier", "--outbound: not with --carrier"),
+        ("target aivc --outbound", "--outbound: with livekit only"),
+        ("target sip:agent@192.0.2.1 --outbound", "--outbound: with livekit only"),
+        ("target livekit --outbound --carrier", "--outbound: not with --carrier"),
+        ("target livekit --outbound --only latency", "latency: not with --outbound"),
     ],
 )
 def test_srtp_where_it_cannot_be_tested_is_refused(
